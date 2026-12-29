@@ -12,7 +12,7 @@ use lyon::{
     path::{builder::BorderRadii, Path, Winding},
 };
 use macroquad::prelude::*;
-use miniquad::{gl::GLenum, BlendFactor, BlendState, BlendValue, CompareFunc, Equation, PrimitiveType, StencilFaceState, StencilOp, StencilState};
+use miniquad::{BlendFactor, BlendState, BlendValue, CompareFunc, Equation, PrimitiveType, StencilFaceState, StencilOp, StencilState};
 use once_cell::sync::Lazy;
 use ordered_float::{FloatCore, NotNan};
 use sasa::AudioManager;
@@ -87,8 +87,8 @@ static PENDING_TEXTURE_DELETIONS: Lazy<Mutex<Vec<Texture2D>>> = Lazy::new(|| Mut
 
 /// Deletes all textures queued up by `SafeTexture` drops so far.
 ///
-/// Deleting a GL texture from a thread other than the one owning the GL
-/// context crashes, so `SafeTextureInner::drop` cannot call `delete`
+/// Textures must be released on the rendering thread, so
+/// `SafeTextureInner::drop` cannot call `delete`
 /// directly (it may run on any thread, e.g. when a background task drops
 /// the last `Arc`). Instead it queues the texture here, and this must be
 /// called periodically from the main (rendering) thread.
@@ -122,24 +122,12 @@ impl SafeTexture {
     }
 
     pub fn with_mipmap(self) -> Self {
-        let id = self.0 .0.raw_miniquad_texture_handle().gl_internal_id();
-        unsafe {
-            use miniquad::gl::*;
-            glBindTexture(GL_TEXTURE_2D, id);
-            glGenerateMipmap(GL_TEXTURE_2D);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR as _);
-        }
+        self.raw_miniquad_texture_handle().generate_mipmaps();
         self
     }
 
-    pub fn with_filter(self, filter: GLenum) -> Self {
-        let id = self.0 .0.raw_miniquad_texture_handle().gl_internal_id();
-        unsafe {
-            use miniquad::gl::*;
-            glBindTexture(GL_TEXTURE_2D, id);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter as _);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter as _);
-        }
+    pub fn with_filter(self, filter: FilterMode) -> Self {
+        self.raw_miniquad_texture_handle().set_min_mag_filter(filter);
         self
     }
 }

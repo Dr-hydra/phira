@@ -106,9 +106,7 @@ fn draw_tex_pts(res: &Resource, texture: Texture2D, order: i8, p: [Point; 4], co
         Vertex::new(p[2].x, p[2].y, 0., sx + sw, sy + sh, color),
         Vertex::new(p[3].x, p[3].y, 0., sx     , sy + sh, color),
     ];
-    res.note_buffer
-        .borrow_mut()
-        .push((order, texture.raw_miniquad_texture_handle().gl_internal_id()), vertices);
+    res.note_buffer.borrow_mut().push(order, texture, vertices);
 }
 
 fn draw_center(res: &Resource, tex: Texture2D, order: i8, scale: f32, color: Color) {

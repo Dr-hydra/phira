@@ -270,8 +270,13 @@ async fn the_main() -> Result<()> {
                 Ok(false) => {
                     main.resume()?;
                 }
-                Ok(true) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Let the Android event loop detach a destroyed Vulkan surface
+                    // before the UI thread can deliver the next resume event.
+                    #[cfg(target_os = "android")]
+                    next_frame().await;
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'app,
             }
         }

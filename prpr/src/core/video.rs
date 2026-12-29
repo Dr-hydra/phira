@@ -82,7 +82,7 @@ impl Video {
 
         let material = load_material(
             shader::VERTEX,
-            shader::FRAGMENT,
+            &shader::FRAGMENT.replace("PLANE_CHANNEL", miniquad::ALPHA_CHANNEL),
             MaterialParams {
                 pipeline_params: PipelineParams::default(),
                 uniforms: Vec::new(),
@@ -276,9 +276,9 @@ uniform sampler2D tex_v;
 void main() {
     float clamp = step(uv.x, 1.0) * step(0.0, uv.x) * step(uv.y, 1.0) * step(0.0, uv.y);
     vec3 yuv = vec3(
-        texture2D(tex_y, uv).a,
-        texture2D(tex_u, uv).a - 0.5,
-        texture2D(tex_v, uv).a - 0.5
+        texture2D(tex_y, uv).PLANE_CHANNEL,
+        texture2D(tex_u, uv).PLANE_CHANNEL - 0.5,
+        texture2D(tex_v, uv).PLANE_CHANNEL - 0.5
     );
     yuv.x = 1.1643 * (yuv.x - 0.0625);
     mat3 color_matrix = mat3(

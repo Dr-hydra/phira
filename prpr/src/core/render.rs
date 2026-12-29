@@ -2,123 +2,86 @@ use macroquad::{
     texture::{RenderTarget, Texture2D},
     window::get_internal_gl,
 };
-use miniquad::{gl::GLuint, RenderPass, Texture, TextureFormat};
+use miniquad::{Context, RenderPass, Texture, TextureFormat, TextureParams};
 
-// TODO: doc
+/// Optional multisampled chart input and two alternating single-sample effect targets.
 pub struct MSRenderTarget {
     dim: (u32, u32),
-    fbo: GLuint,
-    rbo: GLuint,
-    dummy: RenderTarget,
-    output: [Option<RenderTarget>; 2],
+    multisampled: Option<RenderTarget>,
+    output: RenderTarget,
+    previous: Option<RenderTarget>,
 }
 
-pub fn copy_fbo(src: GLuint, dst: GLuint, dim: (u32, u32)) -> bool {
-    unsafe {
-        use miniquad::gl::*;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
-        let (w, h) = (dim.0 as i32, dim.1 as i32);
-        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        glGetError() == GL_NO_ERROR
+fn effect_target(ctx: &mut Context, dim: (u32, u32)) -> RenderTarget {
+    let texture = Texture::new_render_texture(
+        ctx,
+        TextureParams {
+            width: dim.0,
+            height: dim.1,
+            format: TextureFormat::RGB8,
+            ..Default::default()
+        },
+    );
+    RenderTarget {
+        texture: Texture2D::from_miniquad_texture(texture),
+        render_pass: RenderPass::new(ctx, texture, None),
     }
-}
-
-pub fn internal_id(target: RenderTarget) -> GLuint {
-    target.render_pass.gl_internal_id(unsafe { get_internal_gl() }.quad_context)
 }
 
 impl MSRenderTarget {
     pub fn new(dim: (u32, u32), samples: u32) -> Self {
-        let mut fbo = 0;
-        let mut rbo = 0;
-        unsafe {
-            use miniquad::gl::*;
-            glGenRenderbuffers(1, &mut rbo as *mut _);
-            glBindRenderbuffer(GL_RENDERBUFFER, rbo);
-            glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples as _, GL_RGB8, dim.0 as _, dim.1 as _);
-            glGenFramebuffers(1, &mut fbo as *mut _);
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
-        }
-        let gl = unsafe { get_internal_gl() };
-        let texture = Texture::new_render_texture(
-            gl.quad_context,
-            miniquad::TextureParams {
-                width: dim.0,
-                height: dim.1,
-                format: TextureFormat::RGB8,
-                ..Default::default()
-            },
-        );
-        let render_pass = RenderPass::new(gl.quad_context, texture, None);
-        let dummy_render_pass = RenderPass::from_raw(gl.quad_context, fbo, texture);
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        let output = effect_target(ctx, dim);
+        let multisampled = (samples > 1).then(|| RenderTarget {
+            texture: output.texture,
+            render_pass: RenderPass::new_multisampled(ctx, output.texture.raw_miniquad_texture_handle(), samples),
+        });
         Self {
             dim,
-            fbo,
-            rbo,
-            dummy: RenderTarget {
-                texture: Texture2D::from_miniquad_texture(texture),
-                render_pass: dummy_render_pass,
-            },
-            output: [
-                Some(RenderTarget {
-                    texture: Texture2D::from_miniquad_texture(texture),
-                    render_pass,
-                }),
-                None,
-            ],
+            multisampled,
+            output,
+            previous: None,
         }
     }
 
     pub fn blit(&self) {
-        copy_fbo(self.fbo, internal_id(self.output[0].unwrap()), self.dim);
-    }
-
-    pub fn swap(&mut self) {
-        self.output.swap(0, 1);
-        if self.output[0].is_none() {
-            let gl = unsafe { get_internal_gl() };
-            let texture = miniquad::Texture::new_render_texture(
-                gl.quad_context,
-                miniquad::TextureParams {
-                    width: self.dim.0,
-                    height: self.dim.1,
-                    format: TextureFormat::RGB8,
-                    ..Default::default()
-                },
-            );
-            let render_pass = RenderPass::new(gl.quad_context, texture, None);
-            self.output[0] = Some(RenderTarget {
-                texture: Texture2D::from_miniquad_texture(texture),
-                render_pass,
-            });
-            copy_fbo(internal_id(self.output[1].unwrap()), internal_id(self.output[0].unwrap()), self.dim);
+        if let Some(input) = self.multisampled {
+            let ctx = unsafe { get_internal_gl() }.quad_context;
+            input.render_pass.blit_to(ctx, self.output.render_pass, self.dim);
         }
     }
 
+    pub fn swap(&mut self) {
+        let next = self.previous.take().unwrap_or_else(|| {
+            // Initialize pixels outside the first effect's viewport as well.
+            let ctx = unsafe { get_internal_gl() }.quad_context;
+            let target = effect_target(ctx, self.dim);
+            self.output.render_pass.blit_to(ctx, target.render_pass, self.dim);
+            target
+        });
+        self.previous = Some(std::mem::replace(&mut self.output, next));
+    }
+
     pub fn input(&self) -> RenderTarget {
-        self.dummy
+        self.multisampled.unwrap_or(self.output)
     }
 
     pub fn output(&self) -> RenderTarget {
-        self.output[0].unwrap()
+        self.output
     }
 
     pub fn old(&self) -> RenderTarget {
-        self.output[1].unwrap()
+        self.previous.expect("swap must precede reading the previous effect target")
     }
 }
 
 impl Drop for MSRenderTarget {
     fn drop(&mut self) {
-        unsafe {
-            use miniquad::gl::*;
-            glDeleteRenderbuffers(1, &self.rbo as *const _);
-            glDeleteFramebuffers(1, &self.fbo as *const _);
-        }
-        for target in self.output.iter().flatten() {
-            target.delete();
+        // Each regular pass owns its texture. The multisampled pass owns only
+        // its private attachments and borrows the output texture for dimensions.
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        for target in [self.multisampled, Some(self.output), self.previous].into_iter().flatten() {
+            target.render_pass.delete(ctx);
         }
     }
 }

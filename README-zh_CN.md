@@ -1,5 +1,7 @@
 # Phira
 
+此分支在 Android、Windows 和桌面 Linux 上使用 Vulkan。请参阅 [Android APK 构建说明](./VULKAN.md)。下方下载链接指向上游原版。
+
 ![Phira Showcase](https://phira.5wyxi.com/files/github-showcase.png)
 
 ## 下载

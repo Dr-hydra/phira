@@ -8,10 +8,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use macroquad::prelude::*;
-use miniquad::{
-    gl::{GLuint, GL_LINEAR},
-    Texture, TextureWrap,
-};
+use miniquad::TextureWrap;
 use sasa::{AudioClip, AudioManager, Sfx};
 use serde::Deserialize;
 use std::{
@@ -210,7 +207,7 @@ impl ResourcePack {
         macro_rules! load_tex {
             ($path:literal) => {
                 SafeTexture::from(image::load_from_memory(&fs.load_file($path).await.with_context(|| format!("Missing {}", $path))?)?)
-                    .with_filter(GL_LINEAR)
+                    .with_filter(FilterMode::Linear)
             };
         }
         let info: ResPackInfo = serde_yaml::from_str(&String::from_utf8(fs.load_file("info.yml").await.context("Missing info.yml")?)?)?;
@@ -371,14 +368,21 @@ impl ParticleEmitter {
     }
 }
 
-type NoteBufferMap = BTreeMap<(i8, GLuint), Vec<(Vec<Vertex>, Vec<u16>)>>;
+struct NoteBatch {
+    texture: Texture2D,
+    meshes: Vec<(Vec<Vertex>, Vec<u16>)>,
+}
+
+type NoteBufferMap = BTreeMap<(i8, u32), NoteBatch>;
 
 #[derive(Default)]
 pub struct NoteBuffer(NoteBufferMap);
 
 impl NoteBuffer {
-    pub fn push(&mut self, key: (i8, GLuint), vertices: [Vertex; 4]) {
-        let meshes = self.0.entry(key).or_default();
+    pub fn push(&mut self, order: i8, texture: Texture2D, vertices: [Vertex; 4]) {
+        let key = (order, texture.raw_miniquad_texture_handle().id());
+        let batch = self.0.entry(key).or_insert_with(|| NoteBatch { texture, meshes: Vec::new() });
+        let meshes = &mut batch.meshes;
         if meshes.last().is_none_or(|it| it.0.len() + 4 > MAX_SIZE * 4) {
             meshes.push(Default::default());
         }
@@ -393,8 +397,8 @@ impl NoteBuffer {
         gl.flush();
         let gl = gl.quad_gl;
         gl.draw_mode(DrawMode::Triangles);
-        for ((_, tex_id), meshes) in std::mem::take(&mut self.0).into_iter() {
-            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe { Texture::from_raw_id(tex_id, miniquad::TextureFormat::RGBA8) })));
+        for NoteBatch { texture, meshes } in std::mem::take(&mut self.0).into_values() {
+            gl.texture(Some(texture));
             for mesh in meshes {
                 gl.geometry(&mesh.0, &mesh.1);
             }

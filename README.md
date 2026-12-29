@@ -1,5 +1,7 @@
 # Phira
 
+This fork uses Vulkan on Android, Windows and desktop Linux. See the [Android APK build instructions](./VULKAN.md). The download links below point to upstream builds.
+
 ![Phira Showcase](https://phira.5wyxi.com/files/github-showcase.png)
 
 [中文版本](./README-zh_CN.md)
