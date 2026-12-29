@@ -123,7 +123,9 @@ pub struct GameScene {
     pub judge: Judge,
     pub gl: InternalGlContext<'static>,
     player: Option<BasicPlayer>,
+    #[cfg(closed)]
     chart_bytes: Vec<u8>,
+    #[cfg(closed)]
     chart_format: ChartFormat,
     info_offset: f32,
     effects: Vec<Effect>,
@@ -194,7 +196,7 @@ impl GameScene {
 
     pub fn infer_chart_format(info: &ChartInfo, bytes: &[u8]) -> ChartFormat {
         info.format.clone().unwrap_or_else(|| {
-            if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+            if let Ok(text) = std::str::from_utf8(bytes) {
                 if text.starts_with('{') {
                     if text.contains("\"META\"") {
                         ChartFormat::Rpe
@@ -257,6 +259,8 @@ impl GameScene {
         }
 
         let (mut chart, chart_bytes, chart_format) = Self::load_chart(fs.deref_mut(), &info).await?;
+        #[cfg(not(closed))]
+        drop((chart_bytes, chart_format));
         if config.mods.contains(Mods::NO_SHADER) {
             chart.extra.effects.clear();
             chart.extra.global_effects.clear();
@@ -315,7 +319,9 @@ impl GameScene {
             judge,
             gl: unsafe { get_internal_gl() },
             player,
+            #[cfg(closed)]
             chart_bytes,
+            #[cfg(closed)]
             chart_format,
             effects,
             info_offset,

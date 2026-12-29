@@ -530,7 +530,7 @@ async fn parse_notes(
     height: &mut AnimFloat,
     hitsounds: &mut HitSoundMap,
 ) -> Result<Vec<Note>> {
-    let mut notes = Vec::new();
+    let mut notes = Vec::with_capacity(rpe.len());
     for note in rpe {
         let time = r.time(&note.start_time);
         height.set_time(time);
@@ -585,8 +585,19 @@ async fn parse_notes(
                     let alpha = note.alpha.min(255) as f32 / 255.;
                     AnimFloat::new(vec![Keyframe::new(0.0, 0.0, 0), Keyframe::new(time - note.visible_time, alpha, 0)])
                 },
-                translation: AnimVector(AnimFloat::fixed(note.position_x / (RPE_WIDTH / 2.)), AnimFloat::fixed(y_offset)),
-                scale: AnimVector(AnimFloat::fixed(note.size), AnimFloat::fixed(note.size)),
+                translation: AnimVector(
+                    AnimFloat::fixed(note.position_x / (RPE_WIDTH / 2.)),
+                    if y_offset == 0. {
+                        AnimFloat::default()
+                    } else {
+                        AnimFloat::fixed(y_offset)
+                    },
+                ),
+                scale: if note.size == 1. {
+                    AnimVector::default()
+                } else {
+                    AnimVector(AnimFloat::fixed(note.size), AnimFloat::fixed(note.size))
+                },
                 ..Default::default()
             },
             kind,

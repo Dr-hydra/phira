@@ -85,7 +85,13 @@ pub enum JudgeLineKind {
 #[derive(Clone)]
 pub struct JudgeLineCache {
     update_order: Vec<u32>,
+    // RPE visibleTime creates a single discontinuity. Animate only the
+    // notes whose transition this frame crosses, in either direction.
+    appearances: Vec<(f64, u32)>,
+    appeared: usize,
     not_plain_count: usize,
+    #[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+    decorations: std::cell::OnceCell<Option<super::fast_notes::Decorations>>,
     above_indices: Vec<usize>,
     below_indices: Vec<usize>,
 }
@@ -96,7 +102,11 @@ impl JudgeLineCache {
             .sort_by_key(|it| (it.plain(), !it.above, it.speed.not_nan(), ((it.height + it.object.translation.1.now() as f64) * it.speed).not_nan()));
         let mut res = Self {
             update_order: Vec::new(),
+            appearances: Vec::new(),
+            appeared: 0,
             not_plain_count: 0,
+            #[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+            decorations: std::cell::OnceCell::new(),
             above_indices: Vec::new(),
             below_indices: Vec::new(),
         };
@@ -105,11 +115,44 @@ impl JudgeLineCache {
     }
 
     pub(crate) fn reset(&mut self, notes: &mut [Note]) {
-        self.update_order = (0..notes.len() as u32).collect();
+        self.update_order.clear();
+        self.appearances.clear();
+        self.appeared = 0;
+        for (id, note) in notes.iter_mut().enumerate() {
+            let id = id as u32;
+            let obj = &mut note.object;
+            let fixed = |a: &AnimFloat| a.keyframes.len() <= 1 && a.next.is_none();
+            if matches!(note.kind, super::NoteKind::Hold { .. })
+                || !fixed(&obj.translation.0)
+                || !fixed(&obj.translation.1)
+                || !fixed(&obj.scale.0)
+                || !fixed(&obj.scale.1)
+                || !fixed(&obj.rotation)
+            {
+                self.update_order.push(id);
+            } else if !fixed(&obj.alpha) {
+                if let [start, end] = &*obj.alpha.keyframes {
+                    if start.time == 0.
+                        && start.value == 0.
+                        && end.time > 0.
+                        && obj.alpha.next.is_none()
+                        && start.tween.as_any().downcast_ref::<super::StaticTween>().is_some_and(|t| t.0 == 0)
+                    {
+                        self.appearances.push((end.time, id));
+                        obj.alpha.set_time(0.);
+                        continue;
+                    }
+                }
+                self.update_order.push(id);
+            }
+        }
+        self.appearances.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         self.above_indices.clear();
         self.below_indices.clear();
         let mut index = notes.iter().position(|it| it.plain()).unwrap_or(notes.len());
         self.not_plain_count = index;
+        #[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+        self.decorations.take();
         while notes.get(index).is_some_and(|it| it.above) {
             self.above_indices.push(index);
             let speed = notes[index].speed;
@@ -129,6 +172,18 @@ impl JudgeLineCache {
                     break;
                 }
             }
+        }
+    }
+
+    pub(super) fn update_appearances(&mut self, notes: &mut [Note], time: f64) {
+        let events = &self.appearances;
+        while self.appeared < events.len() && events[self.appeared].0 <= time {
+            notes[events[self.appeared].1 as usize].object.alpha.set_time(time);
+            self.appeared += 1;
+        }
+        while self.appeared > 0 && events[self.appeared - 1].0 > time {
+            self.appeared -= 1;
+            notes[events[self.appeared].1 as usize].object.alpha.set_time(time);
         }
     }
 }
@@ -163,6 +218,7 @@ impl JudgeLine {
         self.height.set_time(res.time);
         let line_height = self.height.now();
         let mut ctrl_obj = self.ctrl_obj.borrow_mut();
+        self.cache.update_appearances(&mut self.notes, res.time);
         self.cache.update_order.retain(|id| {
             let note = &mut self.notes[*id as usize];
             note.update(res, parent_rot, &tr, &mut ctrl_obj, line_height as f64);
@@ -233,6 +289,22 @@ impl JudgeLine {
             .append_translation(&self.fetch_pos(res, lines))
     }
 
+    fn render_unordered(&self, above: bool, res: &mut Resource, config: &mut RenderConfig<'_>, bpm_list: &mut BpmList) {
+        let notes = &self.notes[..self.cache.not_plain_count];
+        if notes.is_empty() {
+            return;
+        }
+        #[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+        if let Some(cached) = self.cache.decorations.get_or_init(|| super::fast_notes::Decorations::new(notes)) {
+            if cached.render(res, config, above) {
+                return;
+            }
+        }
+        for note in notes.iter().filter(|it| it.above == above) {
+            note.render(res, config, bpm_list);
+        }
+    }
+
     pub fn render(&self, ui: &mut Ui, res: &mut Resource, lines: &[JudgeLine], bpm_list: &mut BpmList, settings: &ChartSettings, id: usize) {
         let alpha = self.object.alpha.now_opt().unwrap_or(1.0) * res.alpha;
         let color = self.color.now_opt();
@@ -243,22 +315,30 @@ impl JudgeLine {
                 });
             }
             res.with_model(self.object.now_scale(Vector::default()), |res| {
-                res.apply_model(|res| match &self.kind {
-                    JudgeLineKind::Normal => {
-                        let mut color = color.unwrap_or(res.judge_line_color);
-                        color.a *= alpha.max(0.0);
-                        let len = if settings.line_reference_y_axis {
-                            res.info.line_length * settings.line_length_scale / res.aspect_ratio
-                        } else {
-                            res.info.line_length * settings.line_length_scale
+                // Bake the four corners so adjacent plain lines share one model uniform.
+                if matches!(self.kind, JudgeLineKind::Normal) {
+                    let mut color = color.unwrap_or(res.judge_line_color);
+                    color.a *= alpha.max(0.0);
+                    let len = res.info.line_length * settings.line_length_scale;
+                    let (len, half) = if settings.line_reference_y_axis {
+                        (len / res.aspect_ratio, 0.0075 / res.aspect_ratio)
+                    } else {
+                        (len, 0.005)
+                    };
+                    if color.a > 0. && len.abs() > f32::EPSILON {
+                        let corner = |x, y| {
+                            let p = res.world_to_screen(Point::new(x, y));
+                            Vertex::new(p.x, p.y, 0., 0., 0., color)
                         };
-                        let thickness = if settings.line_reference_y_axis {
-                            0.0150 / res.aspect_ratio
-                        } else {
-                            0.0100
-                        };
-                        draw_line(-len, 0., len, 0., thickness, color);
+                        let gl = unsafe { get_internal_gl() }.quad_gl;
+                        gl.texture(None);
+                        gl.draw_mode(DrawMode::Triangles);
+                        gl.geometry(&[corner(-len, half), corner(-len, -half), corner(len, half), corner(len, -half)], &[0, 1, 2, 2, 1, 3]);
                     }
+                    return;
+                }
+                res.apply_model(|res| match &self.kind {
+                    JudgeLineKind::Normal => unreachable!(),
                     JudgeLineKind::Texture(texture, _) => {
                         let mut color = color.unwrap_or(WHITE);
                         color.a = alpha.max(0.0);
@@ -391,19 +471,17 @@ impl JudgeLine {
                     _ => {}
                 }
             }
-            let (vw, vh) = (1.1, 1.);
-            let p = [
-                res.screen_to_world(Point::new(-vw, -vh)),
-                res.screen_to_world(Point::new(-vw, vh)),
-                res.screen_to_world(Point::new(vw, -vh)),
-                res.screen_to_world(Point::new(vw, vh)),
-            ];
-            let height_above = p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) * res.aspect_ratio;
-            let height_below = -p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) * res.aspect_ratio;
             let agg = res.config.aggressive;
-            for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| it.above) {
-                note.render(res, &mut config, bpm_list);
-            }
+            // For affine transforms the vertical extent of the viewport is
+            // given by the second row of the inverse transform.
+            let (height_above, height_below) = if agg && (!self.cache.above_indices.is_empty() || !self.cache.below_indices.is_empty()) {
+                let m = res.model_stack.last().unwrap().try_inverse().unwrap();
+                let radius = m.m21.abs() * 1.1 + m.m22.abs();
+                ((radius + m.m23) * res.aspect_ratio, (radius - m.m23) * res.aspect_ratio)
+            } else {
+                (f32::INFINITY, f32::INFINITY)
+            };
+            self.render_unordered(true, res, &mut config, bpm_list);
             for index in &self.cache.above_indices {
                 let speed = self.notes[*index].speed;
                 let limit = height_above as f64 / speed;
@@ -418,9 +496,7 @@ impl JudgeLine {
                 }
             }
             res.with_model(Matrix::identity().append_nonuniform_scaling(&Vector::new(1.0, -1.0)), |res| {
-                for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| !it.above) {
-                    note.render(res, &mut config, bpm_list);
-                }
+                self.render_unordered(false, res, &mut config, bpm_list);
                 for index in &self.cache.below_indices {
                     let speed = self.notes[*index].speed;
                     let limit = height_below as f64 / speed;

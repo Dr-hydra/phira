@@ -2,7 +2,7 @@ use super::{draw_background, ending::RecordUpdateState, game::GameMode, GameScen
 use crate::{
     config::Config,
     core::{Resource, BOLD_FONT},
-    ext::{poll_future, semi_black, semi_white, LocalTask, RectExt, SafeTexture, BLACK_TEXTURE},
+    ext::{poll_future, semi_black, semi_white, spawn_task, LocalTask, RectExt, SafeTexture, BLACK_TEXTURE},
     fs::FileSystem,
     info::ChartInfo,
     judge::Judge,
@@ -62,31 +62,95 @@ pub struct LoadingScene {
     use_black: bool,
 }
 
-impl LoadingScene {
-    pub async fn load(fs: &mut dyn FileSystem, path: &str) -> Result<(SafeTexture, SafeTexture, Color)> {
-        let image = image::load_from_memory(&fs.load_file(path).await?).context("Failed to decode image")?;
-        let (w, h) = (image.width(), image.height());
-        let size = w as usize * h as usize;
+// Snapshot framebuffer pixels (including high DPI) and the device limit on
+// the render thread. Background image work must not query macroquad.
+struct CoverTarget {
+    screen: (u32, u32),
+    limit: u32,
+}
 
-        let mut blurred_rgb = image.to_rgb8();
-        let color = color_thief::get_palette(&blurred_rgb, color_thief::ColorFormat::Rgb, 10, 2)?[0];
-        let mut vec = unsafe { Vec::from_raw_parts(std::mem::transmute::<*mut u8, *mut [u8; 3]>(blurred_rgb.as_mut_ptr()), size, size) };
-        fastblur::gaussian_blur(&mut vec, w as _, h as _, 50.);
-        std::mem::forget(vec);
-        let mut blurred = Vec::with_capacity(size * 4);
-        for input in blurred_rgb.chunks_exact(3) {
-            blurred.extend_from_slice(input);
-            blurred.push(255);
+impl CoverTarget {
+    fn current() -> Self {
+        // SAFETY: called while polling a local scene on the render thread.
+        // No context reference survives this statement or crosses an await.
+        let (width, height) = unsafe { get_internal_gl() }.quad_context.screen_size();
+        let max_texture = miniquad::max_texture_size();
+        Self {
+            screen: (width as u32, height as u32),
+            limit: if max_texture == 0 {
+                u16::MAX as u32
+            } else {
+                max_texture.min(u16::MAX as u32)
+            },
         }
+    }
+
+    fn dimensions(&self, width: u32, height: u32) -> (u32, u32) {
+        // CropCenter fills both axes. Keep 12.5% headroom for transitions
+        // and do not shrink to a transient zero-sized window.
+        let (sw, sh) = self.screen;
+        let fill = if sw == 0 || sh == 0 {
+            1.
+        } else {
+            (sw as f64 / width as f64).max(sh as f64 / height as f64) * 1.125
+        };
+        let scale = fill.min(1.).min(self.limit as f64 / width.max(height) as f64);
+        let scaled = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+        (scaled(width), scaled(height))
+    }
+}
+
+struct PreparedCover {
+    cover: image::RgbaImage,
+    blurred: Vec<u8>,
+    color: [u8; 3],
+}
+
+fn prepare_cover(bytes: Vec<u8>, target: CoverTarget) -> Result<PreparedCover> {
+    let mut image = image::load_from_memory(&bytes).context("Failed to decode image")?;
+    drop(bytes);
+    let (w, h) = target.dimensions(image.width(), image.height());
+    let scale = w.max(h) as f32 / image.width().max(image.height()) as f32;
+    if (w, h) != (image.width(), image.height()) {
+        image = image.thumbnail_exact(w, h);
+    }
+
+    let cover = image.into_rgba8();
+    // fastblur owns a vector of triples. Preserve the original alpha only on
+    // the sharp cover and keep the background opaque, as before.
+    let mut rgb: Vec<[u8; 3]> = cover.pixels().map(|p| [p[0], p[1], p[2]]).collect();
+    let color = color_thief::get_palette(rgb.as_flattened(), color_thief::ColorFormat::Rgb, 10, 2)?[0];
+    fastblur::gaussian_blur(&mut rgb, w as usize, h as usize, 50. * scale);
+    let mut blurred = Vec::with_capacity(cover.len());
+    for [r, g, b] in rgb {
+        blurred.extend_from_slice(&[r, g, b, 255]);
+    }
+    Ok(PreparedCover {
+        cover,
+        blurred,
+        color: [color.r, color.g, color.b],
+    })
+}
+
+impl LoadingScene {
+    /// Target dimensions for a local chart cover. Call only on the render thread.
+    pub fn cover_size(width: u32, height: u32) -> (u32, u32) {
+        CoverTarget::current().dimensions(width, height)
+    }
+
+    pub async fn load(fs: &mut dyn FileSystem, path: &str) -> Result<(SafeTexture, SafeTexture, Color)> {
+        let bytes = fs.load_file(path).await?;
+        let target = CoverTarget::current();
+        let PreparedCover {
+            cover,
+            blurred,
+            color: [r, g, b],
+        } = spawn_task(move || prepare_cover(bytes, target)).await?;
+        let (w, h) = cover.dimensions();
         Ok((
-            Texture2D::from_rgba8(w as _, h as _, &image.into_rgba8()).into(),
-            Texture2D::from_image(&Image {
-                width: w as _,
-                height: h as _,
-                bytes: blurred,
-            })
-            .into(),
-            Color::from_rgba(color.r, color.g, color.b, 255),
+            Texture2D::from_rgba8(w as _, h as _, &cover).into(),
+            Texture2D::from_rgba8(w as _, h as _, &blurred).into(),
+            Color::from_rgba(r, g, b, 255),
         ))
     }
 
@@ -311,5 +375,26 @@ impl Scene for LoadingScene {
             }
         }
         NextScene::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CoverTarget;
+
+    #[test]
+    fn cover_size_keeps_crop_resolution_without_upscaling() {
+        let target = CoverTarget {
+            screen: (1920, 1080),
+            limit: 8192,
+        };
+        assert_eq!(target.dimensions(6016, 3384), (2160, 1215));
+        assert_eq!(target.dimensions(4000, 4000), (2160, 2160));
+        assert_eq!(target.dimensions(6000, 2000), (3645, 1215));
+        assert_eq!(target.dimensions(1600, 900), (1600, 900));
+        let capped = CoverTarget { limit: 4096, ..target };
+        assert_eq!(capped.dimensions(3000, 6000), (2048, 4096));
+        let minimized = CoverTarget { screen: (0, 0), ..capped };
+        assert_eq!(minimized.dimensions(1920, 1080), (1920, 1080));
     }
 }

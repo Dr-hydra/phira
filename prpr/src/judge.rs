@@ -60,12 +60,55 @@ impl HitSound {
 }
 
 pub fn play_sfx(sfx: &mut Sfx, config: &Config) {
-    if config.volume_sfx <= 1e-2 {
+    play_copies(sfx, config, 1);
+}
+
+// Voices queued together all start at sample zero. Sum their gains before
+// mixing instead of resampling the same clip hundreds of times per callback.
+fn play_copies(sfx: &mut Sfx, config: &Config, count: usize) {
+    if count == 0 || config.volume_sfx <= 1e-2 {
         return;
     }
     let _ = sfx.play(PlaySfxParams {
-        amplifier: config.volume_sfx,
+        amplifier: config.volume_sfx * count.min(crate::core::BUFFER_SIZE) as f32,
     });
+}
+
+#[derive(Default)]
+struct HitSounds {
+    click: usize,
+    flick: usize,
+    drag: usize,
+}
+
+impl HitSounds {
+    fn queue(&mut self, sound: &HitSound) -> bool {
+        match sound {
+            HitSound::Click => self.click += 1,
+            HitSound::Flick => self.flick += 1,
+            HitSound::Drag => self.drag += 1,
+            HitSound::Custom(_) => return false,
+            HitSound::None => {}
+        }
+        true
+    }
+
+    fn play(self, res: &mut Resource) {
+        play_copies(&mut res.sfx_click, &res.config, self.click);
+        play_copies(&mut res.sfx_flick, &res.config, self.flick);
+        play_copies(&mut res.sfx_drag, &res.config, self.drag);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn auto_sfx_aggregate_only_matching_builtin_clips() {
+    let mut sounds = HitSounds::default();
+    for s in [HitSound::Click, HitSound::Drag, HitSound::Click, HitSound::None, HitSound::Flick] {
+        assert!(sounds.queue(&s));
+    }
+    assert!(!sounds.queue(&HitSound::Custom("per-note.wav".into())));
+    assert_eq!((sounds.click, sounds.flick, sounds.drag), (2, 1, 1));
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "ios")))]
@@ -908,25 +951,27 @@ impl Judge {
                 *st += 1;
             }
         }
+        let mut sounds = HitSounds::default();
         for (line_id, id) in judgements.into_iter() {
             self.commit(t, Judgement::Perfect, line_id as _, id, 0.);
-            let (note_transform, note_hitsound) = {
+            let note_transform = {
                 let line = &mut chart.lines[line_id];
                 let note = &mut line.notes[id as usize];
                 let nt = if matches!(note.kind, NoteKind::Hold { .. }) { t } else { note.time };
                 line.object.set_time(nt);
                 note.object.set_time(nt);
-                (note.object.now(res), note.hitsound.clone())
+                note.object.now(res)
             };
             let line = &chart.lines[line_id];
             let note = &line.notes[id as usize];
             res.with_model(line.now_transform(res, &chart.lines) * note_transform, |res| {
                 res.emit_at_origin(note.rotation(line), note.fx_color.unwrap_or_else(|| res.res_pack.info.fx_perfect()))
             });
-            if !matches!(note.kind, NoteKind::Hold { .. }) {
-                note_hitsound.play(res);
+            if !matches!(note.kind, NoteKind::Hold { .. }) && !sounds.queue(&note.hitsound) {
+                note.hitsound.play(res);
             }
         }
+        sounds.play(res);
     }
 
     #[inline]

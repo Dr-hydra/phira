@@ -34,8 +34,12 @@ impl Program {
         })
     }
 
-    pub fn pack(&self, bytes: &[u8]) -> Vec<u8> {
-        self.uniforms.pack(bytes)
+    pub fn uniform_size(&self) -> usize {
+        self.uniforms.size
+    }
+
+    pub fn pack_into(&self, bytes: &[u8], result: &mut [u8]) {
+        self.uniforms.pack_into(bytes, result);
     }
 }
 
@@ -91,14 +95,13 @@ impl Uniforms {
         }
     }
 
-    fn pack(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut result = vec![0; self.size];
+    fn pack_into(&self, bytes: &[u8], result: &mut [u8]) {
+        debug_assert_eq!(result.len(), self.size);
         for &(src, dst, size) in &self.copies {
             if let Some(value) = bytes.get(src..src + size) {
                 result[dst..dst + size].copy_from_slice(value);
             }
         }
-        result
     }
 }
 
@@ -225,7 +228,8 @@ mod tests {
             UniformDesc::new("samples", UniformType::Float2).array(2),
         ]);
         let bytes: Vec<u8> = (0..96).collect();
-        let packed = layout.pack(&bytes);
+        let mut packed = vec![0; layout.size];
+        layout.pack_into(&bytes, &mut packed);
         assert_eq!(packed.len(), 128);
         assert_eq!(packed[..68], bytes[..68]);
         assert_eq!(packed[68..80], [0; 12]);

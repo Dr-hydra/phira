@@ -7,7 +7,6 @@ use chardetng::EncodingDetector;
 use concat_string::concat_string;
 use macroquad::prelude::load_file;
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     any::Any,
     collections::HashMap,
@@ -334,37 +333,41 @@ pub async fn fix_info_with(fs: &mut dyn FileSystem, info: &mut ChartInfo, infer_
     }
     if let Some(chart) = &chart {
         info.chart = chart.to_owned();
-        if let Ok(s) = String::from_utf8(fs.load_file(&info.chart).await?) {
-            if let Ok(mut value) = serde_json::from_str::<Value>(&s) {
-                #[derive(Deserialize)]
-                struct RPEMeta {
-                    name: String,
-                    level: String,
-                    background: String,
-                    charter: String,
-                    composer: Option<String>,
-                    illustration: Option<String>,
-                    song: String,
+        if infer_meta || illustration.is_none() || music.is_none() {
+            // Skip the note and event trees when only the manifest is needed.
+            #[derive(Deserialize)]
+            struct Header {
+                #[serde(rename = "META")]
+                meta: RPEMeta,
+            }
+            #[derive(Deserialize)]
+            struct RPEMeta {
+                name: String,
+                level: String,
+                background: String,
+                charter: String,
+                composer: Option<String>,
+                illustration: Option<String>,
+                song: String,
+            }
+            if let Ok(Header { mut meta }) = serde_json::from_slice::<Header>(&fs.load_file(&info.chart).await?) {
+                if infer_meta {
+                    info.name = meta.name;
+                    infer_diff(info, &meta.level);
+                    info.level = meta.level;
+                    info.charter = meta.charter;
+                    if let Some(val) = meta.composer {
+                        info.composer = val;
+                    }
+                    if let Some(val) = meta.illustration {
+                        info.illustrator = val;
+                    }
                 }
-                if let Ok(mut meta) = serde_json::from_value::<RPEMeta>(value["META"].take()) {
-                    if infer_meta {
-                        info.name = meta.name;
-                        infer_diff(info, &meta.level);
-                        info.level = meta.level;
-                        info.charter = meta.charter;
-                        if let Some(val) = meta.composer {
-                            info.composer = val;
-                        }
-                        if let Some(val) = meta.illustration {
-                            info.illustrator = val;
-                        }
-                    }
-                    if illustration.is_none() {
-                        illustration = get(fs, &mut meta.background).await?;
-                    }
-                    if music.is_none() {
-                        music = get(fs, &mut meta.song).await?;
-                    }
+                if illustration.is_none() {
+                    illustration = get(fs, &mut meta.background).await?;
+                }
+                if music.is_none() {
+                    music = get(fs, &mut meta.song).await?;
                 }
             }
         }

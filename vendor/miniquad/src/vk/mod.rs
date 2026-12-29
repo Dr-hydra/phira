@@ -51,6 +51,8 @@ pub(crate) struct Gpu {
     pipelines: Vec<PipelineState>,
     targets: HashMap<usize, Target>,
     textures: HashMap<u32, GpuTexture>,
+    // Nonzero token identifying reads and writes still pending in the current encoder.
+    texture_epoch: u64,
     buffers: HashMap<u32, Vec<u8>>,
     mipmap_pipeline: Option<wgpu::RenderPipeline>,
     pub(crate) capture_texture: u32,
@@ -119,6 +121,7 @@ impl Gpu {
             pipelines: vec![],
             targets: HashMap::new(),
             textures,
+            texture_epoch: 1,
             buffers: HashMap::new(),
             mipmap_pipeline: None,
             capture_texture: 0,
@@ -147,6 +150,7 @@ impl Gpu {
         if let Some(encoder) = self.encoder.take() {
             self.stream.upload(&self.queue);
             self.queue.submit([encoder.finish()]);
+            self.texture_epoch += 1;
         }
     }
 }
@@ -163,6 +167,16 @@ pub struct GraphicsContext {
     uniforms: Vec<u8>,
     viewport: Rect,
     scissor: Rect,
+}
+
+// On Windows the Vulkan driver must release its device before the OS
+// starts tearing down thread-local state. WindowPayload drops the event
+// handler (and its graphics resources) before dropping this context.
+#[cfg(windows)]
+impl Drop for GraphicsContext {
+    fn drop(&mut self) {
+        let _ = GPU.try_with(|slot| drop(slot.take()));
+    }
 }
 
 impl GraphicsContext {

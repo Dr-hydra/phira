@@ -787,6 +787,10 @@ impl Emitter {
     }
 
     pub fn draw(&mut self, pos: Vec2, dt: f32) {
+        if self.gpu_particles.is_empty() && !self.config.emitting && self.config.post_processing.is_none() {
+            self.position = pos;
+            return;
+        }
         let mut gl = unsafe { get_internal_gl() };
 
         gl.flush();

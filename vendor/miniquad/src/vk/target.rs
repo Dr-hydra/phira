@@ -104,10 +104,10 @@ impl RenderPass {
         with_gpu(|g| {
             if let Some(target) = g.targets.remove(&self.0) {
                 if !target.multisampled {
-                    g.textures.remove(&target.texture.texture);
+                    g.remove_texture(target.texture.texture);
                 }
                 if let Some(depth) = target.owned_depth {
-                    g.textures.remove(&depth.texture);
+                    g.remove_texture(depth.texture);
                 }
             }
         });
@@ -119,6 +119,11 @@ impl RenderPass {
             }
             let src = &g.targets[&self.0];
             let dst = &g.targets[&dest.0];
+            for t in [src, dst] {
+                if !t.multisampled {
+                    g.textures[&t.texture.texture].sampled.set(g.texture_epoch);
+                }
+            }
             if src.multisampled {
                 let from = src.view.clone();
                 let to = dst.view.clone();
@@ -157,6 +162,7 @@ impl Gpu {
     }
     pub(crate) fn capture(&mut self, width: u32, height: u32) {
         if let (Some(screen), Some(dst)) = (self.targets.get(&0), self.textures.get(&self.capture_texture)) {
+            dst.sampled.set(self.texture_epoch);
             let from = screen.color.clone();
             let to = dst.texture.clone();
             self.copy(&from, &to, (width, height));
@@ -186,6 +192,9 @@ impl Gpu {
             PassAction::Clear { color, depth, stencil } => (color, depth, stencil),
         };
         let target = &self.targets[&id];
+        if id != 0 && !target.multisampled {
+            self.textures[&target.texture.texture].sampled.set(self.texture_epoch);
+        }
         let view = target.view.clone();
         let z = target.depth.clone();
         let rgba = color.map(|(r, g, b, a)| wgpu::Color {
@@ -216,6 +225,7 @@ impl Gpu {
             ..Default::default()
         });
         self.pass = Some((id, pass.forget_lifetime()));
+        self.stream.begin_pass();
     }
 }
 impl GraphicsContext {

@@ -11,15 +11,14 @@ use macroquad::prelude::*;
 use miniquad::TextureWrap;
 use sasa::{AudioClip, AudioManager, Sfx};
 use serde::Deserialize;
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, HashMap},
-    ops::DerefMut,
-    path::Path,
-    sync::atomic::AtomicU32,
-};
+use std::{cell::RefCell, collections::HashMap, ops::DerefMut, path::Path, sync::atomic::AtomicU32};
 
-pub const MAX_SIZE: usize = 64; // needs tweaking
+// Chart notes bypass the macroquad batch on Vulkan. Keep enough space for
+// long judgement lines and UI geometry without reserving a chart-sized buffer.
+#[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+pub const MAX_SIZE: usize = 256;
+#[cfg(not(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
+pub const MAX_SIZE: usize = 64;
 pub static DPI_VALUE: AtomicU32 = AtomicU32::new(250);
 pub const BUFFER_SIZE: usize = 1024;
 
@@ -368,43 +367,13 @@ impl ParticleEmitter {
     }
 }
 
-struct NoteBatch {
-    texture: Texture2D,
-    meshes: Vec<(Vec<Vertex>, Vec<u16>)>,
-}
-
-type NoteBufferMap = BTreeMap<(i8, u32), NoteBatch>;
-
-#[derive(Default)]
-pub struct NoteBuffer(NoteBufferMap);
-
-impl NoteBuffer {
-    pub fn push(&mut self, order: i8, texture: Texture2D, vertices: [Vertex; 4]) {
-        let key = (order, texture.raw_miniquad_texture_handle().id());
-        let batch = self.0.entry(key).or_insert_with(|| NoteBatch { texture, meshes: Vec::new() });
-        let meshes = &mut batch.meshes;
-        if meshes.last().is_none_or(|it| it.0.len() + 4 > MAX_SIZE * 4) {
-            meshes.push(Default::default());
-        }
-        let last = meshes.last_mut().unwrap();
-        let i = last.0.len() as u16;
-        last.0.extend_from_slice(&vertices);
-        last.1.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
-    }
-
-    pub fn draw_all(&mut self) {
-        let mut gl = unsafe { get_internal_gl() };
-        gl.flush();
-        let gl = gl.quad_gl;
-        gl.draw_mode(DrawMode::Triangles);
-        for NoteBatch { texture, meshes } in std::mem::take(&mut self.0).into_values() {
-            gl.texture(Some(texture));
-            for mesh in meshes {
-                gl.geometry(&mesh.0, &mesh.1);
-            }
-        }
-    }
-}
+#[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+#[path = "notes.rs"]
+mod notes;
+#[cfg(not(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
+#[path = "notes_legacy.rs"]
+mod notes;
+pub use notes::NoteBuffer;
 
 pub type SfxMap = HashMap<String, Sfx>;
 

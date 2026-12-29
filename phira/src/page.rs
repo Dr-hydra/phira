@@ -40,9 +40,9 @@ use image::DynamicImage;
 use macroquad::prelude::*;
 use prpr::{
     core::{Resource, BOLD_FONT},
-    ext::{semi_black, semi_white, SafeTexture, ScaleType, BLACK_TEXTURE},
+    ext::{semi_black, semi_white, spawn_task, SafeTexture, ScaleType, BLACK_TEXTURE},
     fs,
-    scene::{NextScene, Scene},
+    scene::{LoadingScene, NextScene, Scene},
     task::Task,
     time::TimeManager,
     ui::{FontArc, IntoShading, Shading, TextPainter, Ui},
@@ -173,9 +173,22 @@ impl Illustration {
                     Err(err) => {
                         warn!(?err, "failed to load illustration");
                     }
-                    Ok(illu) => {
-                        self.texture = Images::into_texture(illu);
+                    Ok((thumb, Some(full))) => {
+                        // Local illustrations can be requested by a download worker.
+                        // Only settle() runs on the rendering thread and knows the
+                        // physical screen size. Share the resized result with clones.
+                        let (w, h) = LoadingScene::cover_size(full.width(), full.height());
+                        if (w, h) != (full.width(), full.height()) {
+                            let pending = task.clone();
+                            tokio::spawn(async move {
+                                let resized = spawn_task(move || Ok((thumb, Some(full.thumbnail_exact(w, h))))).await;
+                                *pending.get() = Some(resized);
+                            });
+                            return;
+                        }
+                        self.texture = Images::into_texture((thumb, Some(full)));
                     }
+                    Ok(illu) => self.texture = Images::into_texture(illu),
                 };
                 *self.loaded.lock().unwrap() = Some(self.texture.clone());
                 self.task = None;

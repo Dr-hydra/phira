@@ -159,7 +159,8 @@ impl Chart {
     }
 
     pub fn render(&self, ui: &mut Ui, res: &mut Resource) {
-        res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.)), |res| {
+        let chart_model = Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.));
+        res.apply_model_of(&chart_model, |res| {
             #[cfg(feature = "video")]
             for (video, attach) in &self.extra.videos {
                 if let Some(attach) = attach {
@@ -188,7 +189,9 @@ impl Chart {
                 self.lines[*id].render(ui, res, &self.lines, &mut guard, &self.settings, *id);
             }
             drop(guard);
-            res.note_buffer.borrow_mut().draw_all();
+            res.note_buffer
+                .borrow_mut()
+                .draw_all(crate::ext::nalgebra_to_glm(&chart_model), ui.scissor);
             if res.config.sample_count > 1 {
                 unsafe { get_internal_gl() }.flush();
                 if let Some(target) = &res.chart_target {

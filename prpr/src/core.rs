@@ -30,6 +30,9 @@ pub use chart::{Chart, ChartExtra, ChartSettings, HitSoundMap};
 mod effect;
 pub use effect::{Effect, Uniform};
 
+#[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+mod fast_notes;
+
 mod line;
 pub use line::{GifFrames, JudgeLine, JudgeLineCache, JudgeLineKind, UIElement};
 

@@ -5,6 +5,8 @@ use super::*;
 pub(super) struct PipelineState {
     pub shader: Shader,
     pub params: PipelineParams,
+    pub uniforms: wgpu::BindGroupLayout,
+    pub images: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     buffers: Vec<VertexBuffer>,
     compiled: Vec<(u32, PipelineParams, wgpu::RenderPipeline)>,
@@ -26,7 +28,7 @@ impl PipelineState {
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
+                    has_dynamic_offset: true,
                     min_binding_size: None,
                 },
                 count: None,
@@ -62,9 +64,20 @@ impl PipelineState {
         Self {
             shader,
             params,
+            uniforms,
+            images,
             layout,
             buffers: vertex_buffers(buffers, attrs, &program.attributes),
             compiled: Vec::new(),
+        }
+    }
+
+    /// A single interleaved vertex stream can use draw_indexed's base_vertex.
+    /// Separate vertex and instance streams still need individual offsets.
+    pub fn vertex_stride(&self) -> Option<usize> {
+        match self.buffers.as_slice() {
+            [b] if b.step == wgpu::VertexStepMode::Vertex && b.stride != 0 => Some(b.stride as usize),
+            _ => None,
         }
     }
 

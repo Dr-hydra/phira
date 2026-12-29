@@ -161,6 +161,7 @@ impl TextureParams {
 }
 
 pub(super) struct GpuTexture {
+    pub sampled: std::cell::Cell<u64>,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
@@ -171,6 +172,7 @@ impl GpuTexture {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, params: TextureParams, bytes: Option<&[u8]>) -> Self {
         let texture = params.image(device, 1);
         let result = Self {
+            sampled: std::cell::Cell::new(0),
             view: texture.create_view(&Default::default()),
             texture,
             sampler: params.sampler(device),
@@ -210,6 +212,14 @@ impl GpuTexture {
     }
 }
 
+impl Gpu {
+    pub(super) fn remove_texture(&mut self, id: u32) {
+        if self.textures.remove(&id).is_some() {
+            self.stream.invalidate_texture(id);
+        }
+    }
+}
+
 impl Texture {
     pub fn empty() -> Texture {
         Self {
@@ -241,7 +251,7 @@ impl Texture {
     pub fn delete(&self) {
         if self.texture != 0 {
             with_gpu(|gpu| {
-                gpu.textures.remove(&self.texture);
+                gpu.remove_texture(self.texture);
             });
         }
     }
@@ -295,8 +305,12 @@ impl Texture {
     fn change_sampler(&self, change: impl FnOnce(&mut TextureParams)) {
         with_gpu(|gpu| {
             if let Some(image) = gpu.textures.get_mut(&self.texture) {
+                let previous = (image.params.wrap, image.params.filter);
                 change(&mut image.params);
-                image.sampler = image.params.sampler(&gpu.device);
+                if previous != (image.params.wrap, image.params.filter) {
+                    gpu.stream.invalidate_texture(self.texture);
+                    image.sampler = image.params.sampler(&gpu.device);
+                }
             }
         });
     }
@@ -308,6 +322,7 @@ impl Texture {
             let mipmapped = old.texture.mip_level_count() > 1;
             let params = TextureParams { width, height, ..old.params };
             let replacement = GpuTexture::new(&gpu.device, &gpu.queue, params, bytes);
+            gpu.stream.invalidate_texture(self.texture);
             gpu.textures.insert(self.texture, replacement);
             self.width = width;
             self.height = height;
@@ -326,8 +341,11 @@ impl Texture {
         let (x, y, w, h) = (x_offset as u32, y_offset as u32, width as u32, height as u32);
         assert!(x + w <= self.width && y + h <= self.height);
         with_gpu(|gpu| {
-            // A queued draw can still sample the previous contents (e.g. the glyph atlas).
-            gpu.flush();
+            // Queue writes precede a submission. Flush only when already recorded work
+            // uses the old contents. YUV planes and new glyphs typically need no barrier.
+            if gpu.textures[&self.texture].sampled.get() == gpu.texture_epoch {
+                gpu.flush();
+            }
             let image = &gpu.textures[&self.texture];
             image.upload(&gpu.queue, x, y, w, h, bytes);
             if image.texture.mip_level_count() > 1 {
@@ -360,6 +378,7 @@ impl Texture {
         if image.texture.mip_level_count() != levels {
             let replacement = image.params.image(device, levels);
             encoder.copy_texture_to_texture(image.texture.as_image_copy(), replacement.as_image_copy(), size);
+            gpu.stream.invalidate_texture(self.texture);
             image.view = replacement.create_view(&Default::default());
             image.texture = replacement;
         }

@@ -669,7 +669,7 @@ pub struct Ui<'a> {
 
     pub transform: Matrix,
     pub gl_transform: Mat4,
-    scissor: Option<(i32, i32, i32, i32)>,
+    pub(crate) scissor: Option<(i32, i32, i32, i32)>,
     touches: Option<Vec<Touch>>,
 
     vertex_buffers: VertexBuffers<Vertex, u16>,
