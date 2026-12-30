@@ -286,6 +286,14 @@ impl RenderPass {
         Self(ctx.passes.len() - 1)
     }
 
+    /// GL resolves explicitly in blit_to. Keep the borrowed texture handle
+    /// in sync when the caller switches between effect targets.
+    pub fn set_resolve_texture(&self, ctx: &mut Context, texture: Texture) {
+        let pass = &mut ctx.passes[self.0];
+        debug_assert!(pass.multisample_rbo.is_some());
+        pass.texture = texture;
+    }
+
     /// Copy or resolve the color attachment between passes.
     pub fn blit_to(&self, ctx: &mut Context, dest: RenderPass, dim: (u32, u32)) -> bool {
         let (w, h) = (dim.0 as i32, dim.1 as i32);

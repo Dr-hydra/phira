@@ -97,6 +97,15 @@ impl RenderPass {
     pub fn gl_internal_id(&self, _ctx: &mut Context) -> u32 {
         self.0 as u32
     }
+    /// Select the single-sample output before drawing the next MSAA pass.
+    pub fn set_resolve_texture(&self, _ctx: &mut Context, texture: Texture) {
+        with_gpu(|g| {
+            let target = g.targets.get_mut(&self.0).unwrap();
+            debug_assert!(target.multisampled);
+            debug_assert_eq!((target.color.width(), target.color.height()), (texture.width, texture.height));
+            target.texture = texture;
+        });
+    }
     pub fn texture(&self, _ctx: &mut Context) -> Texture {
         with_gpu(|g| g.targets[&self.0].texture)
     }
@@ -119,33 +128,17 @@ impl RenderPass {
             }
             let src = &g.targets[&self.0];
             let dst = &g.targets[&dest.0];
-            for t in [src, dst] {
-                if !t.multisampled {
-                    g.textures[&t.texture.texture].sampled.set(g.texture_epoch);
-                }
+            let output = &g.textures[&src.texture.texture];
+            output.sampled.set(g.texture_epoch);
+            g.textures[&dst.texture.texture].sampled.set(g.texture_epoch);
+            if src.multisampled && src.texture.texture == dst.texture.texture {
+                // Ending the draw pass completes its inline resolve.
+                g.pass = None;
+                return true;
             }
-            if src.multisampled {
-                let from = src.view.clone();
-                let to = dst.view.clone();
-                // Resolve after all chart batches, before ping-pong effects or HUD.
-                g.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Phira resolve"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &from,
-                        resolve_target: Some(&to),
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Discard,
-                        },
-                    })],
-                    ..Default::default()
-                });
-            } else {
-                let from = src.color.clone();
-                let to = dst.color.clone();
-                g.copy(&from, &to, dim);
-            }
+            let from = if src.multisampled { &output.texture } else { &src.color }.clone();
+            let to = dst.color.clone();
+            g.copy(&from, &to, dim);
             true
         })
     }
@@ -192,9 +185,13 @@ impl Gpu {
             PassAction::Clear { color, depth, stencil } => (color, depth, stencil),
         };
         let target = &self.targets[&id];
-        if id != 0 && !target.multisampled {
+        if id != 0 {
             self.textures[&target.texture.texture].sampled.set(self.texture_epoch);
         }
+        // Adreno can leave the destination black when resolving in a separate
+        // empty load-only pass. Resolve while the draw attachment is live.
+        // Keep the MSAA samples too: a stream upload can split a chart pass.
+        let resolve = target.multisampled.then(|| self.textures[&target.texture.texture].view.clone());
         let view = target.view.clone();
         let z = target.depth.clone();
         let rgba = color.map(|(r, g, b, a)| wgpu::Color {
@@ -213,7 +210,7 @@ impl Gpu {
             label: Some("Phira draw"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
-                resolve_target: None,
+                resolve_target: resolve.as_ref(),
                 depth_slice: None,
                 ops: ops(rgba),
             })],
@@ -309,8 +306,6 @@ mod tests {
         ctx.end_render_pass();
         assert!(msaa.blit_to(&mut ctx, resolved, (8, 4)));
         assert!(resolved.blit_to(&mut ctx, copied, (8, 4)));
-        msaa.delete(&mut ctx);
-        resolved.delete(&mut ctx);
         let mut pixels = [0; 8 * 4 * 4];
         // Read all four storage channels on the emulated RGB8 attachment.
         let rgba = Texture {
@@ -322,6 +317,33 @@ mod tests {
             assert_eq!(&row[..16], &[255, 0, 0, 255].repeat(4));
             assert_eq!(&row[16..], &[0, 255, 0, 255].repeat(4));
         }
+
+        // An odd number of effects switches the next frame's destination.
+        // A submission midway through that frame must preserve earlier samples.
+        let previous = pixels;
+        msaa.set_resolve_texture(&mut ctx, dst);
+        ctx.begin_pass(msaa, PassAction::clear_color(0., 0., 0., 0.));
+        ctx.apply_uniforms(&[0f32, 0., 1., 0.]);
+        ctx.draw(0, 3, 1);
+        with_gpu(Gpu::flush);
+        ctx.apply_scissor_rect(4, 0, 4, 4);
+        ctx.apply_uniforms(&[1f32, 1., 0., 0.]);
+        ctx.draw(0, 3, 1);
+        ctx.end_render_pass();
+        assert!(msaa.blit_to(&mut ctx, copied, (8, 4)));
+        msaa.delete(&mut ctx);
+        rgba.read_pixels(&mut pixels);
+        for row in pixels.chunks_exact(8 * 4) {
+            assert_eq!(&row[..16], &[0, 0, 255, 255].repeat(4));
+            assert_eq!(&row[16..], &[255, 255, 0, 255].repeat(4));
+        }
+        Texture {
+            format: TextureFormat::RGBA8,
+            ..src
+        }
+        .read_pixels(&mut pixels);
+        assert_eq!(pixels, previous);
+        resolved.delete(&mut ctx);
         copied.delete(&mut ctx);
     }
 }

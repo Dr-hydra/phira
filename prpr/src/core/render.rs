@@ -51,15 +51,20 @@ impl MSRenderTarget {
         }
     }
 
-    pub fn swap(&mut self) {
+    pub fn swap(&mut self, ctx: &mut Context) {
         let next = self.previous.take().unwrap_or_else(|| {
             // Initialize pixels outside the first effect's viewport as well.
-            let ctx = unsafe { get_internal_gl() }.quad_context;
             let target = effect_target(ctx, self.dim);
             self.output.render_pass.blit_to(ctx, target.render_pass, self.dim);
             target
         });
         self.previous = Some(std::mem::replace(&mut self.output, next));
+        // The next frame must resolve into the current output without
+        // overwriting the other texture's effect history.
+        if let Some(input) = &mut self.multisampled {
+            input.texture = self.output.texture;
+            input.render_pass.set_resolve_texture(ctx, input.texture.raw_miniquad_texture_handle());
+        }
     }
 
     pub fn input(&self) -> RenderTarget {
@@ -78,7 +83,7 @@ impl MSRenderTarget {
 impl Drop for MSRenderTarget {
     fn drop(&mut self) {
         // Each regular pass owns its texture. The multisampled pass owns only
-        // its private attachments and borrows the output texture for dimensions.
+        // its private attachments and borrows the current resolve texture.
         let ctx = unsafe { get_internal_gl() }.quad_context;
         for target in [self.multisampled, Some(self.output), self.previous].into_iter().flatten() {
             target.render_pass.delete(ctx);

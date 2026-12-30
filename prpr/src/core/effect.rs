@@ -167,7 +167,7 @@ impl Effect {
         }
         self.material.set_uniform("time", self.t as f32);
         let target = res.chart_target.as_mut().unwrap();
-        target.swap();
+        target.swap(gl.quad_context);
         let tex = target.old().texture;
         self.material.set_texture("screenTexture", tex);
         let screen_dim = vec2(tex.width(), tex.height());
