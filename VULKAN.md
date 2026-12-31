@@ -30,7 +30,7 @@ adb -s $serial logcat -d -s Phira:I | Select-String 'Phira renderer: Vulkan'
 ```powershell
 cargo +stable test --locked -p phira -p prpr --lib --features video
 cargo +stable test --locked -p miniquad --lib
-# 在具有 Vulkan 设备的环境中额外验证 MSAA、模板裁剪、查表、绘制顺序和像素读回
+# 在具有 Vulkan 设备的环境中额外验证 MSAA、模板裁剪、查表、按时间切换特效、纹理滤波和像素读回
 cargo +stable test --locked -p miniquad --lib -- --include-ignored --test-threads=1
 # 检查 Android 渲染后端的直接依赖
 cargo +stable tree --locked -p miniquad --target aarch64-linux-android --depth 1
@@ -56,6 +56,16 @@ Vulkan 以单位矩形绘制仿射音符。每个实例传入 44 字节的中心
 载入谱面时，后台线程提前创建特效使用的颜色管线。首次绘制时若编译尚未完成，渲染线程会等待对应结果。相同着色器源码、资源布局和顶点输入可以复用已编译管线。对包含纹理采样的简单计数循环，只有在验证过的中间表示中能证明整段着色器的每个循环都有固定上限时，才会省去额外的循环计数器。分支查表和循环优化均保留原始分辨率与浮点精度，驱动编译路径变化可能产生少量色阶差异。
 
 默认日志保留 Naga 的警告和错误，避免在加载大型着色器时逐条输出表达式解析过程。排查编译问题时可以显式设置 `RUST_LOG=naga=debug,info`，恢复详细输出。测量载入耗时前应撤销这个调试设置。
+
+### 分时特效
+
+部分谱面把多个场景写进同一个片元着色器，再用 `time` 选择当前场景。即使没有执行其他场景的代码，大型程序也可能增加寄存器压力。在这类特效中，`shader/timeline.rs` 从已验证的 Naga 中间表示识别对时间常量的比较，保留重叠区间内的所有相关分支，删除该区间内确定不会执行的代码。原始时间仍会逐帧传入，动画、采样次数、分辨率和浮点精度保持不变。
+
+为控制后台编译开销，只有大型程序会尝试分段。每个材质最多额外编译五个版本，删除的表达式不足两成时跳过该段。工作线程按时间顺序编译，绘制时根据当前实际传入的 `time` 选择已经就绪的管线。尚未就绪、验证失败、找不到对应时间段或时间值无效时，继续使用完整着色器。跳转、暂停和重开不依赖上一次选择的区间。不同管线的驱动优化可能使局部亮度或颜色略有差异。
+
+对于用 `texture2D(screenTexture, vec2(…)/screenSize)` 在相邻像素中存储数据的特效，后端在同一张单层纹理上增加一个最近邻采样器。输入尺寸匹配且坐标正好是像素中心时读取单个像素，避免相邻值混入标志位、位置等数据。分数坐标仍沿用原滤波方式。
+
+调试时可检查 `adb logcat -s Phira:I SAPP:I` 中的 `Vulkan effect pipeline ready`。在同一分辨率和画质下，对照分支切换前后及回退时的图像，重点检查含长按、打击反馈和多层滤镜的片段。GPU 时间戳只反映对应绘制命令的开销。评估实际帧率时，还需记录游戏 SurfaceView 的呈现时间戳。
 
 用 Python 3.10+ 生成可导入的静音压力谱。脚本只使用标准库，默认输出到 `benchmark-charts` 并跳过同名文件。
 

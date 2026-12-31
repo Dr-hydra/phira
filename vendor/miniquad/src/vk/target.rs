@@ -67,12 +67,30 @@ impl PassKey {
     }
 }
 
-/// Compile the single-sample RGB8 variants of materials created inside the
-/// callback. Macroquad owns the logical handles, so collect them by range
-/// without holding a borrow of the device during material creation.
+thread_local! {
+    static PREPARING_EFFECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn preparing_effect() -> bool {
+    PREPARING_EFFECT.get()
+}
+
+/// Prepare chart materials that render to RGB8 and sample a single-level
+/// screenTexture. Other materials retain normal implicit mip selection.
+/// Macroquad owns the logical handles, so collect them by range without
+/// holding a borrow of the device during material creation.
 pub fn prepare_opaque_material<T>(load: impl FnOnce() -> T) -> T {
     let first = with_gpu(|g| g.handles.len());
-    let result = load();
+    let result = {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PREPARING_EFFECT.set(self.0);
+            }
+        }
+        let _reset = Reset(PREPARING_EFFECT.replace(true));
+        load()
+    };
     with_gpu(|g| {
         if first >= g.handles.len() {
             return;
@@ -96,7 +114,7 @@ pub fn prepare_opaque_material<T>(load: impl FnOnce() -> T) -> T {
                 continue;
             }
             let pipeline = &mut g.pipelines[index];
-            pipeline.prepare_effect(compiler, &g.shaders[pipeline.shader.0], params, pass, g.cache);
+            pipeline.prepare_effect(compiler, &mut g.shaders[pipeline.shader.0], params, pass, g.cache);
         }
     });
     result

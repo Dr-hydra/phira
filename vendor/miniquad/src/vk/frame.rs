@@ -19,6 +19,7 @@ pub(super) struct Frame {
     pub state: DrawState,
     images: Vec<Rc<Image>>,
     targets: Vec<Target>,
+    variants: Vec<pipeline::Variant>,
 }
 
 impl Frame {
@@ -44,6 +45,7 @@ impl Frame {
                 state: DrawState::default(),
                 images: Vec::new(),
                 targets: Vec::new(),
+                variants: Vec::new(),
             }
         }
     }
@@ -62,6 +64,7 @@ impl Frame {
                 self.staging.reset();
                 self.targets.clear();
                 self.images.clear();
+                self.variants.clear();
             }
             let info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device.begin_command_buffer(self.cmd, &info).expect("begin frame");
@@ -114,6 +117,12 @@ impl Gpu {
     pub(super) fn retire_target(&mut self, target: Target) {
         if let Some(f) = self.last_frame() {
             f.targets.push(target);
+        }
+    }
+
+    pub(super) fn retire_variants(&mut self, variants: Vec<pipeline::Variant>) {
+        if let Some(f) = self.last_frame() {
+            f.variants.extend(variants);
         }
     }
 

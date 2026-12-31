@@ -70,6 +70,11 @@ pub(super) struct DrawState {
 }
 
 impl DrawState {
+    #[cfg(test)]
+    pub(super) fn bound_pipeline(&self) -> vk::Pipeline {
+        self.pipeline
+    }
+
     pub fn begin(&mut self) {
         self.pipeline = vk::Pipeline::null();
         self.stencil = None;
@@ -182,7 +187,7 @@ impl GraphicsContext {
             let frame = &mut g.frames[g.slot];
             let state = &mut frame.state;
             let cmd = frame.cmd;
-            let native = pipeline.get(program, params, samples, opaque, pass.native, g.cache, pass.depth);
+            let native = pipeline.get(program, params, samples, opaque, pass.native, g.cache, pass.depth, g.compiler.as_ref(), &self.uniforms);
             let switched = state.pipeline != native;
             unsafe {
                 if switched {
@@ -241,11 +246,16 @@ impl GraphicsContext {
             }
             if !program.images.is_empty() {
                 state.image_keys.clear();
-                for &slot in &program.images {
+                for (i, &slot) in program.images.iter().enumerate() {
                     let id = bindings.images.get(slot).map_or(0, |t| t.texture);
                     let images = &g.textures;
                     let image = images.get(&id).unwrap_or_else(|| &images[&0]);
-                    state.image_keys.push((image.image.view, image.sampler));
+                    let sampler = if program.point_sample.is_some_and(|p| p.matches(i, &self.uniforms, &image.image)) {
+                        image.point_sampler(device, &mut g.samplers)
+                    } else {
+                        image.sampler
+                    };
+                    state.image_keys.push((image.image.view, sampler));
                 }
                 let set = frame.descriptors.images(pipeline.images, &state.image_keys);
                 if state.images != set {
@@ -256,6 +266,12 @@ impl GraphicsContext {
                 }
             }
             if let Some(set) = pipeline.lookup_set.filter(|_| switched) {
+                // Binding set 2 with an empty set-1 layout invalidates a
+                // previously bound nonempty image set, even if its handle
+                // is unchanged when the previous pipeline is used again.
+                if program.images.is_empty() {
+                    state.images = vk::DescriptorSet::null();
+                }
                 unsafe {
                     device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 2, &[set], &[]);
                 }

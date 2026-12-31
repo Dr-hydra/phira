@@ -8,6 +8,7 @@ use std::{collections::HashMap, fmt::Write, sync::LazyLock};
 
 mod lookup;
 mod loops;
+pub(super) mod timeline;
 
 pub(super) struct Program {
     device: ash::Device,
@@ -15,25 +16,37 @@ pub(super) struct Program {
     pub fragment: vk::ShaderModule,
     pub attributes: HashMap<String, u32>,
     pub images: Vec<usize>,
+    pub point_sample: Option<PixelRead>,
     pub may_discard: bool,
     pub lookup: Vec<[f32; 4]>,
+    pub timeline: Option<Box<timeline::Plan>>,
     uniforms: Uniforms,
 }
 
 impl Program {
-    pub fn new(device: &ash::Device, vertex: &str, fragment: &str, meta: ShaderMeta, can_use_storage: bool) -> Result<Self, ShaderError> {
+    pub fn new(
+        device: &ash::Device,
+        vertex: &str,
+        fragment: &str,
+        meta: ShaderMeta,
+        can_use_storage: bool,
+        effect: bool,
+    ) -> Result<Self, ShaderError> {
         let uniforms = Uniforms::new(&meta.uniforms.uniforms);
-        let mut interface = Interface::default();
+        let mut interface = Interface {
+            effect,
+            ..Interface::default()
+        };
         let vs = interface.compile(vertex, ShaderType::Vertex, &meta, &uniforms)?;
         let fs = interface.compile(fragment, ShaderType::Fragment, &meta, &uniforms)?;
         check_link(&vs.module, &fs.module)?;
         let may_discard = fs.info.get_entry_point(0).may_kill;
-        let compile = |stage: Stage, shader_type| {
+        let compile = |stage: &Stage, shader_type| {
             stage
                 .spirv()
                 .map_err(|error_message| ShaderError::CompilationError { shader_type, error_message })
         };
-        let vs = compile(vs, ShaderType::Vertex)?;
+        let vs = compile(&vs, ShaderType::Vertex)?;
         let optimized = if can_use_storage { lookup::compile(&fs.module) } else { None };
         let create = |shader_type, words: &[u32]| {
             let info = vk::ShaderModuleCreateInfo::default().code(words);
@@ -48,7 +61,7 @@ impl Program {
             .and_then(|(words, rows)| create(ShaderType::Fragment, &words).ok().map(|module| (module, rows)))
             .map_or_else(
                 || {
-                    let words = compile(fs, ShaderType::Fragment)?;
+                    let words = compile(&fs, ShaderType::Fragment)?;
                     create(ShaderType::Fragment, &words).map(|module| (module, Vec::new()))
                 },
                 Ok,
@@ -66,7 +79,13 @@ impl Program {
             fragment,
             attributes: interface.attributes,
             images: interface.images,
+            point_sample: interface.point_sample,
             may_discard,
+            timeline: if effect && lookup.is_empty() {
+                timeline::Plan::new(fs, uniforms.time)
+            } else {
+                None
+            },
             lookup,
             uniforms,
         })
@@ -177,12 +196,17 @@ struct Uniforms {
     block: String,
     copies: Vec<(usize, usize, usize)>,
     size: usize,
+    // Packed macroquad offset and the corresponding std140 member offset.
+    time: Option<(usize, usize)>,
+    screen_size: Option<usize>,
 }
 
 impl Uniforms {
     fn new(fields: &[UniformDesc]) -> Self {
         let mut block = String::from("layout(std140, set=0, binding=0) uniform MaterialUniforms {\n");
         let mut copies = Vec::new();
+        let mut time = None;
+        let mut screen_size = None;
         let (mut src, mut dst) = (0, 0usize);
         for field in fields {
             let ty = match field.uniform_type {
@@ -206,6 +230,12 @@ impl Uniforms {
             block.push_str(";\n");
             for _ in 0..field.array_count {
                 dst = dst.next_multiple_of(alignment);
+                if field.name == "time" && field.uniform_type == UniformType::Float1 && !array {
+                    time = Some((src, dst));
+                }
+                if field.name == "screenSize" && field.uniform_type == UniformType::Float2 && !array {
+                    screen_size = Some(src);
+                }
                 copies.push((src, dst, size));
                 src += size;
                 dst += if array { size.next_multiple_of(16) } else { size };
@@ -220,6 +250,8 @@ impl Uniforms {
             block,
             copies,
             size: dst.max(16).next_multiple_of(16),
+            time,
+            screen_size,
         }
     }
 
@@ -236,11 +268,31 @@ impl Uniforms {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PixelRead {
+    slot: usize,
+    size_offset: usize,
+}
+
+impl PixelRead {
+    // The dimensions are already known on the CPU. A per-fragment
+    // textureSize query inside a sampling loop is costly on mobile GPUs.
+    pub fn matches(self, slot: usize, bytes: &[u8], image: &super::Image) -> bool {
+        if self.slot != slot || image.levels != 1 {
+            return false;
+        }
+        let dim = [image.width as f32, image.height as f32].map(f32::to_ne_bytes);
+        bytes.get(self.size_offset..self.size_offset + 8) == Some(dim.as_flattened())
+    }
+}
+
 #[derive(Default)]
 struct Interface {
+    effect: bool,
     attributes: HashMap<String, u32>,
     varyings: HashMap<String, (u32, String)>,
     images: Vec<usize>,
+    point_sample: Option<PixelRead>,
 }
 
 impl Interface {
@@ -251,9 +303,20 @@ impl Interface {
         } else {
             naga::ShaderStage::Fragment
         };
+        let pixel_reads = self.effect
+            && !vertex
+            && !source
+                .lines()
+                .map(str::trim_start)
+                .any(|line| line.starts_with('#') && !line.starts_with("#version"));
         let source = self.translate(source, vertex, meta, uniforms)?;
         let stage = Stage::parse(stage, &source).map_err(|error_message| ShaderError::CompilationError { shader_type, error_message })?;
         self.check_bindings(&stage.module, uniforms)?;
+        if pixel_reads && !Self::shadows_screen(&stage.module) {
+            if let Some(replacement) = self.pixel_reads(&source, meta, uniforms) {
+                return Ok(replacement);
+            }
+        }
         if vertex {
             // The preprocessor can remove declarations seen by the translator.
             for arg in &stage.module.entry_points[0].function.arguments {
@@ -263,6 +326,69 @@ impl Interface {
             }
         }
         Ok(stage)
+    }
+
+    // The pixel helper accesses the globals. Do not capture a function's
+    // own dimensions or a sampler parameter that happens to share a name.
+    fn shadows_screen(module: &naga::Module) -> bool {
+        let shadows = |name: &Option<String>| matches!(name.as_deref(), Some("screenSize" | "mq_tex_screenTexture" | "mq_sampler_screenTexture"));
+        module
+            .functions
+            .iter()
+            .any(|(_, f)| f.arguments.iter().any(|a| shadows(&a.name)) || f.local_variables.iter().any(|(_, v)| shadows(&v.name)))
+    }
+
+    // Some effects encode coordinates, flags and hit feedback in neighboring
+    // RGB8 texels. Even a tiny linear-filter contribution can change a packed
+    // integer. Use a second sampler on the same single-level chart target for
+    // exact pixel centers only. Preserve filtering elsewhere, including calls
+    // to the same helper with fractional coordinates.
+    fn pixel_reads(&mut self, source: &str, meta: &ShaderMeta, uniforms: &Uniforms) -> Option<Stage> {
+        let size_offset = uniforms.screen_size?;
+        if meta.images != ["Texture", "_ScreenTexture", "screenTexture"]
+            || !self.images.contains(&2)
+            || source.contains("texture2D mq_tex_screenTexture,")
+            || source.contains("mq_pixel")
+            || uniforms.time.is_none()
+        {
+            return None;
+        }
+        static PIXEL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\btexture\(sampler2D\(mq_tex_screenTexture, mq_sampler_screenTexture\),\s*(vec2\s*\([^();#]{1,128}\))\s*/\s*screenSize\s*\)")
+                .unwrap()
+        });
+        let std::borrow::Cow::Owned(mut replacement) = PIXEL.replace_all(source, "mq_pixel($1, screenSize)") else {
+            return None;
+        };
+        let decl = "uniform sampler mq_sampler_screenTexture;";
+        let at = replacement.find(decl)? + decl.len();
+        let slot = self.images.len();
+        replacement.insert_str(
+            at,
+            &format!(
+                r#"
+layout(set=1,binding={}) uniform texture2D mq_pixel_image;
+layout(set=1,binding={}) uniform sampler mq_pixel_sampler;
+vec4 mq_pixel(vec2 p, vec2 dim) {{
+    vec2 uv = p / dim;
+    if (all(equal(fract(p), vec2(0.5)))) {{
+        return textureLod(sampler2D(mq_pixel_image, mq_pixel_sampler), uv, 0.0);
+    }}
+    return textureLod(sampler2D(mq_tex_screenTexture, mq_sampler_screenTexture), uv, 0.0);
+}}
+"#,
+                slot * 2,
+                slot * 2 + 1
+            ),
+        );
+        let adapted = Stage::parse(naga::ShaderStage::Fragment, &replacement).ok()?;
+        self.images.push(2);
+        if self.check_bindings(&adapted.module, uniforms).is_err() {
+            self.images.pop();
+            return None;
+        }
+        self.point_sample = Some(PixelRead { slot, size_offset });
+        Some(adapted)
     }
 
     // Chart GLSL can introduce its own layout declarations. Naga checks a
@@ -436,6 +562,40 @@ mod tests {
         assert_eq!(packed[112..120], bytes[88..96]);
         layout.pack_into(&bytes[..80], &mut packed);
         assert_eq!(packed[96..], [0; 32]);
+    }
+
+    #[test]
+    fn pixel_center_reads_require_unshadowed_chart_inputs() {
+        let meta = ShaderMeta {
+            images: vec!["Texture".into(), "_ScreenTexture".into(), "screenTexture".into()],
+            uniforms: UniformBlockLayout {
+                uniforms: vec![
+                    UniformDesc::new("screenSize", UniformType::Float2),
+                    UniformDesc::new("time", UniformType::Float1),
+                ],
+            },
+        };
+        let uniforms = Uniforms::new(&meta.uniforms.uniforms);
+        let adapted = |effect, helper: &str, call: &str| {
+            let source = format!(
+                "uniform sampler2D screenTexture; uniform sampler2D _ScreenTexture; uniform vec2 screenSize;
+                {helper}
+                void main() {{ gl_FragColor={call}; }}"
+            );
+            let mut interface = Interface {
+                effect,
+                ..Default::default()
+            };
+            let stage = interface.compile(&source, ShaderType::Fragment, &meta, &uniforms).unwrap();
+            stage.spirv().unwrap();
+            interface.point_sample.is_some()
+        };
+        let read = "texture2D(screenTexture, vec2(.5,.5) / screenSize)";
+        assert!(adapted(true, "", read));
+        assert!(!adapted(false, "", read));
+        assert!(!adapted(true, &format!("vec4 sampleAt(vec2 screenSize) {{return {read};}}"), "sampleAt(screenSize*.5)"));
+        assert!(!adapted(true, &format!("vec4 sampleAt(sampler2D screenTexture) {{return {read};}}"), "sampleAt(_ScreenTexture)"));
+        assert!(!adapted(true, "\n#define screenSize vec2(2.)", read));
     }
 
     #[test]

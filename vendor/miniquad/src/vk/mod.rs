@@ -167,23 +167,27 @@ struct ShaderSource {
     fragment: Box<str>,
     meta: ShaderMeta,
     storage: bool,
+    effect: bool,
     shader: Shader,
 }
 
 impl Shader {
     pub fn new(_ctx: &mut Context, vertex: &str, fragment: &str, meta: ShaderMeta) -> Result<Self, ShaderError> {
+        let effect = target::preparing_effect();
         with_gpu(|g| {
-            if let Some(index) = g
-                .shader_cache
-                .iter()
-                .position(|s| s.storage == g.can_use_storage && s.vertex.as_ref() == vertex && s.fragment.as_ref() == fragment && s.meta == meta)
-            {
+            if let Some(index) = g.shader_cache.iter().position(|s| {
+                s.storage == g.can_use_storage
+                    && s.effect == effect
+                    && s.vertex.as_ref() == vertex
+                    && s.fragment.as_ref() == fragment
+                    && s.meta == meta
+            }) {
                 let hit = g.shader_cache.remove(index);
                 let shader = hit.shader;
                 g.shader_cache.push(hit);
                 return Ok(shader);
             }
-            let program = Program::new(&g.device, vertex, fragment, meta.clone(), g.can_use_storage)?;
+            let program = Program::new(&g.device, vertex, fragment, meta.clone(), g.can_use_storage, effect)?;
             let limits = &g.limits;
             if program.uniform_size() > limits.max_uniform_buffer_range as usize
                 || program.images.len()
@@ -196,13 +200,25 @@ impl Shader {
             let shader = Shader(g.shaders.len());
             g.shaders.push(program);
             if g.shader_cache.len() == 32 {
-                g.shader_cache.remove(0);
+                let evicted = g.shader_cache.remove(0);
+                // Logical handles can outlive a cache entry. Keep their base
+                // program and retire only optional timed pipelines and IR.
+                if evicted.effect {
+                    g.shaders[evicted.shader.0].timeline = None;
+                    for i in 0..g.pipelines.len() {
+                        if g.pipelines[i].shader.0 == evicted.shader.0 {
+                            let variants = g.pipelines[i].evict_variants();
+                            g.retire_variants(variants);
+                        }
+                    }
+                }
             }
             g.shader_cache.push(ShaderSource {
                 vertex: vertex.into(),
                 fragment: fragment.into(),
                 meta,
                 storage: g.can_use_storage,
+                effect,
                 shader,
             });
             Ok(shader)

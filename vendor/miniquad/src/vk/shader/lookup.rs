@@ -311,16 +311,28 @@ mod tests {
         let dst = Texture::new_render_texture(
             &mut ctx,
             TextureParams {
-                width: keys.len() as u32,
+                width: keys.len() as u32 + 1,
                 height: 1,
                 ..Default::default()
             },
         );
         let target = RenderPass::new(&mut ctx, dst, None);
+        let sample = Texture::from_rgba8(&mut ctx, 1, 1, &[9, 21, 33, 255]);
+        let image_shader = Shader::new(
+            &mut ctx,
+            "attribute vec2 pos; void main(){gl_Position=vec4(pos,0.,1.);}",
+            "uniform sampler2D img; void main(){gl_FragColor=texture2D(img,vec2(.5));}",
+            ShaderMeta {
+                images: vec!["img".into()],
+                uniforms: UniformBlockLayout { uniforms: vec![] },
+            },
+        )
+        .unwrap();
+        let image_pipeline = Pipeline::new(&mut ctx, &[BufferLayout::default()], &[VertexAttribute::new("pos", VertexFormat::Float2)], image_shader);
         let bindings = Bindings {
             vertex_buffers: vec![Buffer::immutable(&mut ctx, BufferType::VertexBuffer, &[-1f32, -1., 3., -1., -1., 3.])],
             index_buffer: Buffer::immutable(&mut ctx, BufferType::IndexBuffer, &[0u16, 1, 2]),
-            images: vec![],
+            images: vec![sample],
         };
         let fragment = source();
         for optimized in [false, true] {
@@ -332,21 +344,31 @@ mod tests {
             let pipeline = Pipeline::new(&mut ctx, &[BufferLayout::default()], &[VertexAttribute::new("pos", VertexFormat::Float2)], shader);
             assert_eq!(with_gpu(|g| g.pipelines[g.handles[pipeline.0].0].lookup_set.is_some()), optimized);
             ctx.begin_pass(target, PassAction::default());
-            ctx.apply_pipeline(&pipeline);
             ctx.apply_bindings(&bindings);
+            // Exercise sampled -> lookup-only -> same sampled material in
+            // one pass. Binding set 2 can disturb the old set 1.
+            ctx.apply_pipeline(&image_pipeline);
+            ctx.apply_scissor_rect(0, 0, 1, 1);
+            ctx.draw(0, 3, 1);
+            ctx.apply_pipeline(&pipeline);
             for (x, key) in keys.iter().enumerate() {
                 ctx.apply_uniforms(key);
                 ctx.apply_scissor_rect(x as i32, 0, 1, 1);
                 ctx.draw(0, 3, 1);
             }
+            ctx.apply_pipeline(&image_pipeline);
+            ctx.apply_scissor_rect(keys.len() as i32, 0, 1, 1);
+            ctx.draw(0, 3, 1);
             ctx.end_render_pass();
-            let mut pixels = vec![0; keys.len() * 4];
+            let mut pixels = vec![0; (keys.len() + 1) * 4];
             dst.read_pixels(&mut pixels);
+            assert_eq!(&pixels[keys.len() * 4..], &[9, 21, 33, 255]);
             for (&key, pixel) in keys.iter().zip(pixels.chunks_exact(4)) {
                 let row = (1..128).find(|&i| key < (20 + i * 2) as f32).unwrap_or(128) - 1;
                 assert_eq!(pixel, [row as u8, 2, 3, 255], "optimized={}, key={}", optimized, key);
             }
         }
         target.delete(&mut ctx);
+        sample.delete();
     }
 }

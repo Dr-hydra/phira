@@ -1,30 +1,69 @@
 use super::memory::MappedBuffer;
 use super::*;
-use std::{ffi::CStr, sync::mpsc, thread};
+use std::{
+    collections::VecDeque,
+    convert::TryInto,
+    ffi::CStr,
+    ops::Range,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+};
 
-type Job = Box<dyn FnOnce() + Send>;
+type OptionalJob = Box<dyn FnMut() -> bool + Send>;
+
+enum Job {
+    Base(Box<dyn FnOnce() + Send>),
+    Optional(OptionalJob),
+}
 
 /// A single device worker overlaps driver compilation with chart parsing.
 /// The render thread owns all handles and joins the worker before teardown.
 pub(super) struct Compiler {
     jobs: mpsc::Sender<Job>,
     thread: thread::JoinHandle<()>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Compiler {
     pub fn new() -> Option<Self> {
         let (jobs, rx) = mpsc::channel::<Job>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
         let thread = thread::Builder::new()
             .name("VK pipelines".into())
             .spawn(move || {
-                for job in rx {
-                    job();
+                let mut optional = VecDeque::<OptionalJob>::new();
+                while !stop.load(Ordering::Relaxed) {
+                    // Between variants, let a new chart's base pipelines go
+                    // first. A driver call already in progress must finish.
+                    let next = match rx.try_recv() {
+                        Ok(job) => job,
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if let Some(mut job) = optional.pop_front() {
+                                if job() {
+                                    optional.push_back(job);
+                                }
+                                continue;
+                            }
+                            let Ok(job) = rx.recv() else { break };
+                            job
+                        }
+                    };
+                    match next {
+                        Job::Base(job) => job(),
+                        Job::Optional(job) => optional.push_back(job),
+                    }
                 }
             })
             .ok()?;
-        Some(Self { jobs, thread })
+        Some(Self { jobs, thread, stopping })
     }
     pub fn finish(self) {
+        self.stopping.store(true, Ordering::Relaxed);
         drop(self.jobs);
         let _ = self.thread.join();
     }
@@ -49,6 +88,50 @@ pub(super) struct PipelineState {
     inputs: VertexInputs,
     compiled: Vec<(PipelineKey, vk::Pipeline)>,
     pending: Option<(PipelineKey, mpsc::Receiver<vk::Pipeline>)>,
+    timeline: Option<Box<TimeVariants>>,
+}
+
+// Only the prewarmed, single-sample opaque key uses these pipelines. Start
+// optional compilation on first use so it never precedes other materials
+// queued during loading. Until a variant arrives the normal pipeline works.
+struct TimeVariants {
+    key: PipelineKey,
+    offset: usize,
+    job: Option<OptionalJob>,
+    pending: mpsc::Receiver<Variant>,
+    ready: Vec<Variant>,
+}
+
+pub(super) struct Variant {
+    device: ash::Device,
+    range: Range<f32>,
+    handle: vk::Pipeline,
+}
+
+impl Drop for Variant {
+    fn drop(&mut self) {
+        // Either never delivered to the render thread, or retired behind
+        // the last fence that could reference this handle.
+        unsafe { self.device.destroy_pipeline(self.handle, None) };
+    }
+}
+
+impl TimeVariants {
+    fn select(&mut self, compiler: &Compiler, bytes: &[u8]) -> Option<vk::Pipeline> {
+        if let Some(job) = self.job.take() {
+            let _ = compiler.jobs.send(Job::Optional(job));
+        }
+        for variant in self.pending.try_iter() {
+            #[cfg(feature = "log-impl")]
+            crate::info!("Vulkan effect pipeline ready for {:?}", variant.range);
+            self.ready.push(variant);
+        }
+        let time = f32::from_ne_bytes(bytes.get(self.offset..self.offset + 4)?.try_into().ok()?);
+        if !time.is_finite() {
+            return None;
+        }
+        self.ready.iter().find(|v| v.range.contains(&time)).map(|v| v.handle)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -59,6 +142,10 @@ struct PipelineKey {
 }
 
 impl PipelineState {
+    pub fn evict_variants(&mut self) -> Vec<Variant> {
+        self.timeline.take().map_or_else(Vec::new, |t| t.ready)
+    }
+
     #[cfg(test)]
     pub fn is_preparing(&self) -> bool {
         self.pending.is_some()
@@ -91,6 +178,7 @@ impl PipelineState {
             inputs: vertex_inputs(buffers, attrs, &program.attributes),
             compiled: Vec::new(),
             pending: None,
+            timeline: None,
         };
 
         // Identical set layouts let draws reuse descriptors across materials.
@@ -178,7 +266,7 @@ impl PipelineState {
     pub fn prepare_effect(
         &mut self,
         compiler: &Compiler,
-        program: &Program,
+        program: &mut Program,
         mut params: PipelineParams,
         pass: vk::RenderPass,
         cache: vk::PipelineCache,
@@ -206,8 +294,48 @@ impl PipelineState {
                 }
             }
         };
-        if compiler.jobs.send(Box::new(job)).is_ok() {
+        if compiler.jobs.send(Job::Base(Box::new(job))).is_ok() {
             self.pending = Some((key, rx));
+            if let Some(plan) = program.timeline.take() {
+                let offset = plan.offset;
+                let inputs = self.inputs.clone();
+                let device = self.device.clone();
+                let vertex = program.vertex;
+                let mut variants = plan.into_variants();
+                let (tx, pending) = mpsc::channel();
+                let job = move || {
+                    if let Some(Some((range, words))) = variants.next() {
+                        let info = vk::ShaderModuleCreateInfo::default().code(&words);
+                        // Revalidated by Naga. The base module, pass, layout
+                        // and cache all outlive the compiler thread.
+                        let Ok(module) = (unsafe { device.create_shader_module(&info, None) }) else {
+                            return variants.len() > 0;
+                        };
+                        let result = Self::compile(&device, &inputs, layout, [vertex, module], key, pass, cache);
+                        unsafe { device.destroy_shader_module(module, None) };
+                        if let Ok(handle) = result {
+                            if tx
+                                .send(Variant {
+                                    range,
+                                    handle,
+                                    device: device.clone(),
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    variants.len() > 0
+                };
+                self.timeline = Some(Box::new(TimeVariants {
+                    key,
+                    offset,
+                    job: Some(Box::new(job)),
+                    pending,
+                    ready: Vec::new(),
+                }));
+            }
         }
     }
 
@@ -220,6 +348,8 @@ impl PipelineState {
         pass: vk::RenderPass,
         cache: vk::PipelineCache,
         depth_attached: bool,
+        compiler: Option<&Compiler>,
+        uniforms: &[u8],
     ) -> vk::Pipeline {
         // RGB8 targets use RGBA8 storage. Preserve the clear alpha of 1 so
         // subsequent effects sample the same opaque color as the GL version.
@@ -237,6 +367,13 @@ impl PipelineState {
             depth_attached,
             params: p,
         };
+        if let (Some(timeline), Some(compiler)) = (&mut self.timeline, compiler) {
+            if timeline.key == key {
+                if let Some(pipeline) = timeline.select(compiler, uniforms) {
+                    return pipeline;
+                }
+            }
+        }
         if let Some((_, pipeline)) = self.compiled.iter().find(|(k, _)| *k == key) {
             return *pipeline;
         }
@@ -340,6 +477,7 @@ impl Drop for PipelineState {
                     self.device.destroy_pipeline(pipeline, None);
                 }
             }
+            drop(self.timeline.take());
             for &(_, pipeline) in &self.compiled {
                 self.device.destroy_pipeline(pipeline, None);
             }
@@ -526,6 +664,162 @@ fn stencil_op(op: StencilOp) -> vk::StencilOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_base_pipelines_take_priority_between_variants() {
+        let worker = Compiler::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (resume, pause) = mpsc::channel();
+        let events = tx.clone();
+        let mut first = true;
+        worker
+            .jobs
+            .send(Job::Optional(Box::new(move || {
+                if first {
+                    first = false;
+                    events.send(1).unwrap();
+                    pause.recv().unwrap();
+                    true
+                } else {
+                    events.send(3).unwrap();
+                    false
+                }
+            })))
+            .unwrap();
+        assert_eq!(rx.recv().unwrap(), 1);
+        worker.jobs.send(Job::Base(Box::new(move || tx.send(2).unwrap()))).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(rx.recv().unwrap(), 2);
+        assert_eq!(rx.recv().unwrap(), 3);
+        worker.finish();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn timed_effect_keeps_center_texels_and_filtered_samples_across_seeks() {
+        let mut ctx = GraphicsContext::init(Gpu::new(GraphicsContext::instance(), None, false));
+        let mut fragment = String::from("uniform float gain; uniform vec2 screenSize; uniform float time; uniform sampler2D screenTexture;");
+        // Three independent code paths large enough to exercise the actual
+        // compiler threshold. Zero gain keeps the expected colors exact.
+        for name in ["red", "purple", "blue"] {
+            fragment.push_str(&format!("float {name}(float v) {{"));
+            fragment.push_str(&"v=sin(v*.8+.1)+.25;".repeat(320));
+            fragment.push_str("return v; }");
+        }
+        fragment.push_str(
+            "void main(){
+                float t=time;
+                float x=.5;
+                if(t<1.) x=.5+gain*red(t);
+                if(t>=1. && t<2.) x=1.+gain*purple(t);
+                if(t>=2.) x=1.5+gain*blue(t);
+                gl_FragColor=texture2D(screenTexture,vec2(x,.5)/screenSize);
+            }",
+        );
+        let (shader, pipeline) = prepare_opaque_material(|| {
+            let shader = Shader::new(
+                &mut ctx,
+                "attribute vec2 pos; void main(){gl_Position=vec4(pos,0.,1.);}",
+                &fragment,
+                ShaderMeta {
+                    images: vec!["Texture".into(), "_ScreenTexture".into(), "screenTexture".into()],
+                    uniforms: UniformBlockLayout {
+                        uniforms: vec![
+                            UniformDesc::new("gain", UniformType::Float1),
+                            UniformDesc::new("screenSize", UniformType::Float2),
+                            UniformDesc::new("time", UniformType::Float1),
+                        ],
+                    },
+                },
+            )
+            .unwrap();
+            let pipeline = Pipeline::new(&mut ctx, &[BufferLayout::default()], &[VertexAttribute::new("pos", VertexFormat::Float2)], shader);
+            (shader, pipeline)
+        });
+        with_gpu(|g| {
+            assert!(g.shaders[shader.0].point_sample.is_some());
+            assert_eq!(g.pipelines[g.handles[pipeline.0].0].timeline.as_ref().unwrap().offset, 12);
+        });
+        let source = Texture::from_rgba8(&mut ctx, 2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]);
+        let target = Texture::new_render_texture(
+            &mut ctx,
+            TextureParams {
+                width: 1,
+                height: 1,
+                format: TextureFormat::RGB8,
+                ..Default::default()
+            },
+        );
+        let pass = RenderPass::new(&mut ctx, target, None);
+        let bindings = Bindings {
+            vertex_buffers: vec![Buffer::immutable(&mut ctx, BufferType::VertexBuffer, &[-1f32, -1., 3., -1., -1., 3.])],
+            index_buffer: Buffer::immutable(&mut ctx, BufferType::IndexBuffer, &[0u16, 1, 2]),
+            images: vec![Texture::empty(), Texture::empty(), source],
+        };
+        for (i, t) in [0.5f32, 2., 1., 0.5, 2.5, 1.99, f32::NAN].iter().copied().enumerate() {
+            ctx.begin_pass(pass, PassAction::clear_color(0., 0., 0., 1.));
+            ctx.apply_pipeline(&pipeline);
+            ctx.apply_bindings(&bindings);
+            ctx.apply_uniforms(&[0.0f32, 2., 1., t]);
+            ctx.draw(0, 3, 1);
+            with_gpu(|g| {
+                let native = &mut g.pipelines[g.handles[pipeline.0].0];
+                if i == 0 {
+                    // Complete all optional jobs before testing the optimized
+                    // path, without timing assumptions about the host driver.
+                    let timeline = native.timeline.as_mut().unwrap();
+                    assert!(timeline.job.is_none());
+                    timeline.ready.extend(timeline.pending.iter());
+                } else {
+                    let timeline = native.timeline.as_ref().unwrap();
+                    assert_eq!(timeline.ready.len(), 3);
+                    let bound = g.frames[g.slot].state.bound_pipeline();
+                    assert_eq!(timeline.ready.iter().any(|v| v.handle == bound && v.range.contains(&t)), t.is_finite());
+                }
+            });
+            ctx.end_render_pass();
+            let mut pixel = [0; 3];
+            target.read_pixels(&mut pixel);
+            if t >= 2. {
+                assert_eq!(pixel, [0, 0, 255]);
+            } else if t >= 1. {
+                assert_eq!(pixel[1], 0);
+                assert!((127..=128).contains(&pixel[0]) && (127..=128).contains(&pixel[2]));
+            } else {
+                assert_eq!(pixel, [255, 0, 0]);
+            }
+        }
+        // Evict while an optional pipeline is referenced by an unsubmitted
+        // draw. The logical handle must still work after falling back.
+        for evict in [true, false] {
+            ctx.begin_pass(pass, PassAction::clear_color(0., 0., 0., 1.));
+            ctx.apply_pipeline(&pipeline);
+            ctx.apply_bindings(&bindings);
+            ctx.apply_uniforms(&[0.0f32, 2., 1., 2.]);
+            ctx.draw(0, 3, 1);
+            if evict {
+                for n in 0..32 {
+                    Shader::new(
+                        &mut ctx,
+                        "attribute vec2 pos; void main(){gl_Position=vec4(pos,0.,1.);}",
+                        &format!("void main(){{ gl_FragColor=vec4({n}.); }}"),
+                        ShaderMeta {
+                            images: vec![],
+                            uniforms: UniformBlockLayout { uniforms: vec![] },
+                        },
+                    )
+                    .unwrap();
+                }
+                with_gpu(|g| assert!(g.pipelines[g.handles[pipeline.0].0].timeline.is_none()));
+            }
+            ctx.end_render_pass();
+            let mut pixel = [0; 3];
+            target.read_pixels(&mut pixel);
+            assert_eq!(pixel, [0, 0, 255]);
+        }
+        pass.delete(&mut ctx);
+        source.delete();
+    }
 
     #[test]
     fn vertex_layout_preserves_unused_fields_but_trims_empty_slots() {

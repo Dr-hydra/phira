@@ -200,6 +200,14 @@ fn extent(width: u32, height: u32) -> vk::Extent3D {
 }
 
 impl GpuTexture {
+    pub(super) fn point_sampler(&self, device: &ash::Device, cache: &mut HashMap<(TextureWrap, FilterMode), vk::Sampler>) -> vk::Sampler {
+        TextureParams {
+            filter: FilterMode::Nearest,
+            ..self.params
+        }
+        .sampler(device, cache)
+    }
+
     pub(super) fn new(gpu: &mut Gpu, params: TextureParams, bytes: Option<&[u8]>) -> Self {
         Self::with_levels(gpu, params, bytes, 1)
     }
