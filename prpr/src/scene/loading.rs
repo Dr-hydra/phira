@@ -23,7 +23,8 @@ const FADE_IN_TIME: f32 = 0.6;
 
 pub type UploadFn = Arc<dyn Fn(Vec<u8>) -> Task<Result<RecordUpdateState>>>;
 pub type UpdateFn = Box<dyn FnMut(f64, &mut Resource, &mut Judge)>;
-pub type SaveFn = Box<dyn Fn(SimpleRecord) -> Result<()>>;
+/// Save a local result and return the prior high score, including for guest play.
+pub type SaveFn = Box<dyn Fn(SimpleRecord) -> Result<u32>>;
 
 fn transition_time() -> Option<f32> {
     if PREFER_REDUCED_MOTION.load(Ordering::Relaxed) {

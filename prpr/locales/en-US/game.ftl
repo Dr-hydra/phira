@@ -7,6 +7,8 @@ offset-save = Save
 analysis-prompt = Press "Analyze" to auto-analyze
 analysis-computing = Analyzing...
 auto-offset-btn = Analyze
+judge-phigros = Phigros Normal
+judge-challenge = Phigros Challenge
 speed = Speed Multiplier
 game-over = Game Over
 

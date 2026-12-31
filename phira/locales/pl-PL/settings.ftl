@@ -78,3 +78,6 @@ about-content =
   { $localization }
 
   I wielu innych dobrowolnych recenzentów chartów. Pełną listę można znaleźć na https://phira.moe/staff
+
+item-judge-mode = Tryb oceny
+item-judge-mode-sub = Wyniki Phigros są zapisywane lokalnie dla każdego trybu.

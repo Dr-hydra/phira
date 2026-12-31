@@ -4,6 +4,8 @@ adjust-offset = Ajustar deslocamento
 offset-cancel = Cancelar
 offset-reset = Resetar
 offset-save = Salvar
+judge-phigros = Phigros Normal
+judge-challenge = Phigros Desafio
 speed = Velocidade
 
 ex-time-out-of-range = O tempo está fora do alcance

@@ -33,7 +33,7 @@ use macroquad::prelude::*;
 use once_cell::sync::Lazy;
 use phira_mp_common::{ClientCommand, CompactPos, JudgeEvent, TouchFrame};
 use prpr::{
-    config::Mods,
+    config::{JudgeMode, Mods},
     core::{Tweenable, BOLD_FONT},
     ext::{
         open_url, poll_future, rect_shadow, semi_black, semi_white, unzip_into, JoinToString, LocalTask, RectExt, SafeTexture, ScaleType,
@@ -440,13 +440,12 @@ impl SongScene {
         } else {
             chart.illu
         };
-        let record = get_data()
-            .charts
-            .iter()
-            .find(|it| Some(&it.local_path) == local_path.as_ref())
-            .and_then(|it| it.record.clone())
-            .or_else(|| local_path.as_ref().and_then(|path| get_data().local_records.get(path).cloned().flatten()));
-        let fetch_best_task = if get_data().me.is_some() {
+        let data = get_data();
+        let record = local_path
+            .as_deref()
+            .and_then(|path| data.chart_record(path, data.config.judge_mode))
+            .cloned();
+        let fetch_best_task = if data.config.judge_mode == JudgeMode::Phira && data.me.is_some() {
             chart.info.id.map(|id| Task::new(Client::best_record(id)))
         } else {
             None
@@ -732,18 +731,11 @@ impl SongScene {
         }));
     }
 
-    fn update_record(&mut self, new_rec: SimpleRecord) -> Result<()> {
-        let rec = get_data_mut()
-            .charts
-            .iter_mut()
-            .find(|it| Some(&it.local_path) == self.local_path.as_ref())
-            .map(|it| &mut it.record)
-            .or_else(|| {
-                self.local_path
-                    .clone()
-                    .map(|path| get_data_mut().local_records.entry(path).or_insert(None))
-            });
-        let Some(rec) = rec else {
+    fn merge_online_record(&mut self, new_rec: SimpleRecord) -> Result<()> {
+        if get_data().config.judge_mode != JudgeMode::Phira {
+            return Ok(());
+        }
+        let Some(path) = &self.local_path else {
             if let Some(rec) = &mut self.record {
                 rec.update(&new_rec);
             } else {
@@ -751,15 +743,11 @@ impl SongScene {
             }
             return Ok(());
         };
-        if let Some(rec) = rec {
-            if rec.update(&new_rec) {
-                save_data()?;
-            }
-        } else {
-            *rec = Some(new_rec);
+        let (_, changed) = get_data_mut().update_chart_record(path, JudgeMode::Phira, new_rec);
+        if changed {
             save_data()?;
         }
-        self.record = rec.clone();
+        self.record = get_data().chart_record(path, JudgeMode::Phira).cloned();
         Ok(())
     }
 
@@ -850,13 +838,19 @@ impl SongScene {
         is_unlock: bool,
     ) -> Result<LocalSceneTask> {
         let mut fs = fs_from_path(local_path)?;
+        let judge_mode = get_data().config.judge_mode;
         let can_rated = id.is_some() || local_path.starts_with(':');
         #[cfg(feature = "video")]
         let local_path = local_path.to_owned();
         #[cfg(closed)]
         let rated = {
             let config = &get_data().config;
-            !config.offline_mode && can_rated && !mods.intersects(Mods::UNRATED) && !config.use_keyboard && config.speed >= 1.0 - 1e-3
+            judge_mode == JudgeMode::Phira
+                && !config.offline_mode
+                && can_rated
+                && !mods.intersects(Mods::UNRATED)
+                && !config.use_keyboard
+                && config.speed >= 1.0 - 1e-3
         };
         #[cfg(not(closed))]
         let rated = false;
@@ -966,23 +960,12 @@ impl SongScene {
 
         let save_fn: Option<SaveFn> = Some(Box::new({
             let local_path = local_path.to_string();
-            move |new_rec| -> Result<()> {
-                let rec = get_data_mut()
-                    .charts
-                    .iter_mut()
-                    .find(|it| it.local_path == local_path)
-                    .map(|it| &mut it.record)
-                    .or_else(|| Some(get_data_mut().local_records.entry(local_path.clone()).or_insert(None)))
-                    .unwrap();
-                if let Some(rec) = rec {
-                    if rec.update(&new_rec) {
-                        save_data()?;
-                    }
-                } else {
-                    *rec = Some(new_rec);
+            move |new_rec| -> Result<u32> {
+                let (previous, changed) = get_data_mut().update_chart_record(&local_path, judge_mode, new_rec);
+                if changed {
                     save_data()?;
                 }
-                Ok(())
+                Ok(previous)
             }
         }));
 
@@ -990,6 +973,7 @@ impl SongScene {
             let mut info = fs::load_info(fs.as_mut()).await?;
             info.id = id;
             let mut config = get_data().config.clone();
+            config.judge_mode = judge_mode;
             config.player_name = get_data()
                 .me
                 .as_ref()
@@ -1679,7 +1663,7 @@ impl Scene for SongScene {
                 })
             });
             self.record = None;
-            self.fetch_best_task = if get_data().me.is_some() {
+            self.fetch_best_task = if get_data().config.judge_mode == JudgeMode::Phira && get_data().me.is_some() {
                 self.info.id.map(|id| Task::new(Client::best_record(id)))
             } else {
                 None
@@ -2087,7 +2071,7 @@ impl Scene for SongScene {
                         warn!(?err, "failed to fetch best record");
                     }
                     Ok(rec) => {
-                        self.update_record(rec)?;
+                        self.merge_online_record(rec)?;
                     }
                 }
                 self.fetch_best_task = None;
@@ -2718,12 +2702,25 @@ impl Scene for SongScene {
                 .anchor(0., 1.)
                 .size(1.2)
                 .draw();
-            ui.text(format!("{:.2}%", accuracy * 100.))
+            let acc_rect = ui
+                .text(format!("{:.2}%", accuracy * 100.))
                 .pos(r.x, r.bottom() + 0.01)
                 .anchor(0., 0.)
                 .size(0.7)
                 .color(semi_white(0.7))
                 .draw();
+
+            let judge_mode = get_data().config.judge_mode;
+            if judge_mode != JudgeMode::Phira {
+                ui.text(judge_mode.label())
+                    .pos(acc_rect.right() + 0.025, acc_rect.center().y)
+                    .anchor(0., 0.5)
+                    .no_baseline()
+                    .size(0.45)
+                    .max_width(0.44)
+                    .color(semi_white(0.85))
+                    .draw();
+            }
 
             if self.info.id.is_some() {
                 let h = 0.09;

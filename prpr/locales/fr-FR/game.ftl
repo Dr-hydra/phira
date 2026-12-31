@@ -4,6 +4,8 @@ adjust-offset = Ajuster le décalage
 offset-cancel = Annuler
 offset-reset = Réinitialiser
 offset-save = Enregistrer
+judge-phigros = Phigros Normal
+judge-challenge = Phigros Défi
 speed = Vitesse
 
 ex-time-out-of-range = L'heure est hors plage

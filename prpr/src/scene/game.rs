@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     bin::BinaryReader,
-    config::{Config, Mods},
+    config::{Config, JudgeMode, Mods},
     core::{BadNote, Chart, ChartExtra, Effect, Point, Resource, UIElement, Vector, PGR_FONT},
     ext::{parse_time, screen_aspect, semi_white, RectExt, SafeTexture, ScaleType},
     fs::FileSystem,
@@ -51,6 +51,16 @@ use inner::*;
 
 const WAIT_TIME: f64 = 0.5;
 const AFTER_TIME: f64 = 0.7;
+
+impl JudgeMode {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Phira => "Phira".into(),
+            Self::Phigros => tl!("judge-phigros"),
+            Self::PhigrosChallenge => tl!("judge-challenge"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -306,7 +316,7 @@ impl GameScene {
 
         let exercise_range = (chart.offset + info_offset + res.config.offset) as f64..res.track_length;
 
-        let judge = Judge::new(&chart);
+        let judge = Judge::new_with_mode(&chart, res.config.judge_mode);
 
         let music = Self::new_music(&mut res)?;
         Ok(Self {
@@ -954,6 +964,7 @@ impl Scene for GameScene {
                     #[cfg(closed)]
                     if let Some(upload_fn) = &self.upload_fn {
                         if !self.res.config.offline_mode
+                            && self.res.config.judge_mode == JudgeMode::Phira
                             && !self.res.config.mods.intersects(Mods::UNRATED)
                             && !self.res.config.use_keyboard
                             && self.res.config.speed >= 1.0 - 1e-3
@@ -977,10 +988,10 @@ impl Scene for GameScene {
                     };
                     self.next_scene = match self.mode {
                         GameMode::Normal | GameMode::NoRetry | GameMode::View => {
-                            let historic_best = self.player.as_ref().map_or(0, |it| it.historic_best);
+                            let mut historic_best = self.player.as_ref().map_or(0, |it| it.historic_best);
                             if let Some(new_rec) = &record {
                                 if let Some(f) = &self.save_fn {
-                                    f(new_rec.clone())?;
+                                    historic_best = historic_best.max(f(new_rec.clone())?);
                                 }
                                 if let Some(best) = &mut self.best_record {
                                     best.update(new_rec);
@@ -1002,7 +1013,7 @@ impl Scene for GameScene {
                                 self.res.icon_proceed.clone(),
                                 self.res.mod_icons.clone(),
                                 self.res.info.clone(),
-                                self.judge.result(),
+                                result,
                                 &self.res.config,
                                 self.res.res_pack.ending.clone(),
                                 self.upload_fn.as_ref().map(Arc::clone),
@@ -1027,6 +1038,8 @@ impl Scene for GameScene {
             self.gl.quad_gl.viewport(self.res.camera.viewport);
             self.judge.update(&mut self.res, &mut self.chart, &mut self.bad_notes);
             self.gl.quad_gl.viewport(None);
+        } else {
+            self.judge.suspend_input();
         }
         if let Some(update) = &mut self.update_fn {
             update(self.res.time, &mut self.res, &mut self.judge);

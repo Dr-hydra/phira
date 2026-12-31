@@ -1,7 +1,9 @@
 //! Judgement system
 
+mod phigros;
+
 use crate::{
-    config::Config,
+    config::{Config, JudgeMode},
     core::{BadNote, Chart, NoteKind, Point, Resource, Vector, NOTE_WIDTH_RATIO_BASE},
     ext::{get_viewport, NotNanExt},
 };
@@ -186,7 +188,7 @@ pub enum JudgeStatus {
 }
 
 #[repr(u8)]
-#[derive(Debug, Copy, Clone, Serialize)]
+#[derive(Debug, Copy, Clone, Serialize, PartialEq, Eq)]
 pub enum Judgement {
     Perfect,
     Good,
@@ -309,6 +311,7 @@ pub mod inner;
 use inner::*;
 
 type Judgements = Vec<(f64, u32, u32, Result<Judgement, bool>)>;
+type Pending = (Judgement, usize, u32, Option<f64>);
 
 #[repr(C)]
 pub struct Judge {
@@ -322,6 +325,7 @@ pub struct Judge {
 
     pub(crate) inner: JudgeInner,
     pub judgements: RefCell<Judgements>,
+    phigros: Option<Box<phigros::Engine>>,
 }
 
 #[derive(Default)]
@@ -343,6 +347,10 @@ pub fn take_wheel() -> (f32, f32) {
 
 impl Judge {
     pub fn new(chart: &Chart) -> Self {
+        Self::new_with_mode(chart, JudgeMode::Phira)
+    }
+
+    pub fn new_with_mode(chart: &Chart, mode: JudgeMode) -> Self {
         let notes = chart
             .lines
             .iter()
@@ -361,12 +369,16 @@ impl Judge {
 
             inner: JudgeInner::new(chart.lines.iter().map(|it| it.notes.iter().filter(|it| !it.fake).count() as u32).sum()),
             judgements: RefCell::new(Vec::new()),
+            phigros: (mode != JudgeMode::Phira).then(|| Box::new(phigros::Engine::new(chart, mode))),
         }
     }
 
     pub fn reset(&mut self) {
         self.notes.iter_mut().for_each(|it| it.1 = 0);
         self.trackers.clear();
+        if let Some(engine) = &mut self.phigros {
+            engine.reset();
+        }
         self.inner.reset();
         self.judgements.borrow_mut().clear();
     }
@@ -385,6 +397,9 @@ impl Judge {
             }
         }
         self.last_time = t;
+        if let Some(engine) = &mut self.phigros {
+            engine.advance_to(chart, t);
+        }
     }
 
     pub fn commit(&mut self, t: f64, what: Judgement, line_id: u32, note_id: u32, diff: f64) {
@@ -402,9 +417,19 @@ impl Judge {
         self.inner.real_time_accuracy()
     }
 
+    pub(crate) fn suspend_input(&mut self) {
+        if let Some(engine) = &mut self.phigros {
+            engine.reset_input();
+        }
+    }
+
     #[inline]
     pub fn score(&self) -> u32 {
-        self.inner.score()
+        if self.phigros.as_ref().is_some_and(|engine| engine.challenge()) {
+            (self.accuracy() * 1_000_000.).round() as u32
+        } else {
+            self.inner.score()
+        }
     }
 
     pub(crate) fn on_new_frame() {
@@ -455,6 +480,11 @@ impl Judge {
     pub fn update(&mut self, res: &mut Resource, chart: &mut Chart, bad_notes: &mut Vec<BadNote>) {
         if res.config.autoplay() {
             self.auto_play_update(res, chart);
+            return;
+        }
+        if let Some(engine) = &mut self.phigros {
+            let results = engine.update(res, chart, self.judgements.get_mut());
+            self.finish_frame(res, chart, bad_notes, results);
             return;
         }
         const X_DIFF_MAX: f64 = 0.21 / (16. / 9.) * 2.;
@@ -837,6 +867,13 @@ impl Judge {
                 }
             }
         }
+        self.finish_frame(res, chart, bad_notes, judgements);
+    }
+
+    // Both manual rulesets use the same scoring events, hit effects and audio.
+    fn finish_frame(&mut self, res: &mut Resource, chart: &mut Chart, bad_notes: &mut Vec<BadNote>, judgements: Vec<Pending>) {
+        let t = res.time;
+        let spd = res.config.speed as f64;
         for (judgement, line_id, id, diff) in judgements {
             let line = &mut chart.lines[line_id];
             let note = &mut line.notes[id as usize];
@@ -976,7 +1013,12 @@ impl Judge {
 
     #[inline]
     pub fn result(&self) -> PlayResult {
-        self.inner.result()
+        let mut result = self.inner.result();
+        if let Some(engine) = &self.phigros {
+            result.score = self.score();
+            result.std = engine.std_dev() as f32;
+        }
+        result
     }
 
     #[inline]

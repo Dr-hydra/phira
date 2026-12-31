@@ -6,5 +6,7 @@ offset-save = บันทึก
 ex-time-out-of-range = เวลาอยู่นอกที่กำหนด
 ex-invalid-format = format ไม่ถูกต้อง
 ex-time-set = เวลาถูกเปลี่ยน
+judge-phigros = Phigros ปกติ
+judge-challenge = Phigros ท้าทาย
 speed = ความเร็ว
 game-over = Game Over

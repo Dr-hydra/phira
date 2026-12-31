@@ -27,6 +27,8 @@ item-sfx = Ses efektleri
 item-bgm = Arkaplan müziği
 item-cali = Dengeyi ayarla
 
+item-judge-mode = Değerlendirme modu
+item-judge-mode-sub = Phigros puanları her mod için cihazda ayrı tutulur.
 item-show-acc = Doğruluğu gerçek zamanlı göster
 item-dc-pause = Durdurmak için çift dokun
 item-dhint = Aynı anda gelen notaları belirt

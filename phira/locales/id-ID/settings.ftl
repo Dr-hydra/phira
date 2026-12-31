@@ -27,6 +27,8 @@ item-sfx = Volume efek suara
 item-bgm = Volume BGM
 item-cali = Penyesuaian offset
 
+item-judge-mode = Mode penilaian
+item-judge-mode-sub = Skor Phigros disimpan secara lokal per mode.
 item-show-acc = Tunjukkan akurasi waktu nyata
 item-dc-pause = Tekan dua kali untuk pause
 item-dhint = Double hint

@@ -47,6 +47,18 @@ impl Mods {
     }
 }
 
+/// The timing and scoring rules used for manual play. Old saves and unknown
+/// modes keep the original Phira rules.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum JudgeMode {
+    Phigros,
+    PhigrosChallenge,
+    #[default]
+    #[serde(other)]
+    Phira,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +76,7 @@ pub struct Config {
     pub fullscreen_mode: bool,
     pub fxaa: bool,
     pub interactive: bool,
+    pub judge_mode: JudgeMode,
     pub mods: Mods,
     pub mp_address: String,
     pub mp_enabled: bool,
@@ -103,6 +116,7 @@ impl Default for Config {
             double_hint: true,
             fxaa: false,
             interactive: true,
+            judge_mode: JudgeMode::Phira,
             mods: Mods::default(),
             mp_address: "mp2.phira.cn:12345".to_owned(),
             mp_enabled: false,

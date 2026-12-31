@@ -2,7 +2,7 @@ prpr_l10n::tl_file!("ending");
 
 use super::{draw_background, game::SimpleRecord, loading::UploadFn, NextScene, Scene};
 use crate::{
-    config::{Config, Mods},
+    config::{Config, JudgeMode, Mods},
     core::{BOLD_FONT, PGR_FONT},
     ext::{create_audio_manger, rect_shadow, semi_black, semi_white, RectExt, SafeTexture, ScaleType},
     info::ChartInfo,
@@ -44,6 +44,7 @@ pub struct EndingScene {
     player_rks: Option<f32>,
     autoplay: bool,
     use_keyboard: bool,
+    judge_mode: JudgeMode,
     speed: f32,
     mods: Mods,
     next: u8, // 0 -> none, 1 -> pop, 2 -> exit
@@ -112,7 +113,7 @@ impl EndingScene {
             update_state: if upload_task.is_some() {
                 None
             } else {
-                let (best, improvement) = if result.score > historic_best {
+                let (best, improvement) = if best_record.is_some() && result.score > historic_best {
                     (true, result.score - historic_best)
                 } else {
                     (false, 0)
@@ -132,6 +133,7 @@ impl EndingScene {
             player_rks,
             autoplay: config.autoplay(),
             use_keyboard: config.use_keyboard,
+            judge_mode: config.judge_mode,
             speed: config.speed,
             mods: config.mods,
             next: 0,
@@ -543,7 +545,9 @@ impl Scene for EndingScene {
             } else {
                 format!("{:.2}x", self.speed)
             };
-            let status_text = if !self.rated && !self.autoplay && !self.use_keyboard {
+            let status_text = if self.judge_mode != JudgeMode::Phira {
+                format!("{} {spd}", self.judge_mode.label())
+            } else if !self.rated && !self.autoplay && !self.use_keyboard {
                 if spd.is_empty() {
                     "UNRATED".to_string()
                 } else {

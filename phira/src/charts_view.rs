@@ -44,6 +44,7 @@ pub fn delete_local_chart(path: &str) -> Result<()> {
         if let Some(index) = data.find_chart_by_path(path) {
             data.charts.remove(index);
         }
+        data.forget_chart_records(path);
     }
     save_data()?;
     NEED_UPDATE.store(true, Ordering::SeqCst);

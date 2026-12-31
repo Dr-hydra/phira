@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use prpr::{
-    config::{Config, Mods},
+    config::{Config, JudgeMode, Mods},
     info::ChartInfo,
     scene::SimpleRecord,
     ui::PREFER_REDUCED_MOTION,
@@ -95,6 +95,12 @@ pub struct LocalChart {
     pub played_unlock: bool,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct PhigrosRecords {
+    normal: Option<SimpleRecord>,
+    challenge: Option<SimpleRecord>,
+}
+
 fn default_anys_gateway() -> String {
     "https://anys.mivik.moe".to_string()
 }
@@ -119,6 +125,8 @@ pub struct Data {
     pub login_source: Option<LoginSource>,
     pub charts: Vec<LocalChart>,
     pub local_records: HashMap<String, Option<SimpleRecord>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    phigros_records: HashMap<String, PhigrosRecords>,
     pub config: Config,
     pub message_check_time: Option<DateTime<Utc>>,
     pub language: Option<String>,
@@ -323,6 +331,8 @@ impl Data {
         let charts = dir::charts()?;
         self.local_records
             .retain(|local_path, _| Path::new(&format!("{charts}/{local_path}")).exists());
+        self.phigros_records
+            .retain(|path, _| path.starts_with(':') || Path::new(&format!("{charts}/{path}")).exists());
 
         self.config.init();
         PREFER_REDUCED_MOTION.store(self.prefer_reduced_motion, Ordering::Relaxed);
@@ -331,6 +341,42 @@ impl Data {
 
     pub fn find_chart_by_path(&self, local_path: &str) -> Option<usize> {
         self.charts.iter().position(|local| local.local_path == local_path)
+    }
+
+    pub fn chart_record(&self, path: &str, mode: JudgeMode) -> Option<&SimpleRecord> {
+        match mode {
+            JudgeMode::Phira => self
+                .charts
+                .iter()
+                .find(|chart| chart.local_path == path)
+                .and_then(|chart| chart.record.as_ref())
+                .or_else(|| self.local_records.get(path)?.as_ref()),
+            JudgeMode::Phigros => self.phigros_records.get(path)?.normal.as_ref(),
+            JudgeMode::PhigrosChallenge => self.phigros_records.get(path)?.challenge.as_ref(),
+        }
+    }
+
+    /// Return the previous score and whether the local record changed.
+    pub fn update_chart_record(&mut self, path: &str, mode: JudgeMode, result: SimpleRecord) -> (u32, bool) {
+        let slot = match mode {
+            JudgeMode::Phira => match self.find_chart_by_path(path) {
+                Some(index) => &mut self.charts[index].record,
+                None => self.local_records.entry(path.to_owned()).or_default(),
+            },
+            JudgeMode::Phigros => &mut self.phigros_records.entry(path.to_owned()).or_default().normal,
+            JudgeMode::PhigrosChallenge => &mut self.phigros_records.entry(path.to_owned()).or_default().challenge,
+        };
+        if let Some(best) = slot {
+            (best.score as u32, best.update(&result))
+        } else {
+            *slot = Some(result);
+            (0, true)
+        }
+    }
+
+    pub fn forget_chart_records(&mut self, path: &str) {
+        self.local_records.remove(path);
+        self.phigros_records.remove(path);
     }
 
     pub fn collection_uuids(&self) -> &[Uuid] {
@@ -391,5 +437,61 @@ impl Data {
             })
             .value()
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_save_and_separate_judgement_records_round_trip() {
+        let mut data: Data = serde_json::from_str(r#"{"config":{"speed":1.25}}"#).unwrap();
+        assert_eq!(data.config.judge_mode, JudgeMode::Phira);
+        assert_eq!(data.config.speed, 1.25);
+        assert_eq!(serde_json::from_str::<Config>(r#"{"judgeMode":"unknown"}"#).unwrap().judge_mode, JudgeMode::Phira);
+
+        let path = "custom/test";
+        data.charts.push(LocalChart {
+            info: ChartInfo::default().into(),
+            local_path: path.into(),
+            record: None,
+            mods: Mods::empty(),
+            played_unlock: false,
+        });
+        let modes = [
+            (JudgeMode::Phira, 810_000),
+            (JudgeMode::Phigros, 970_000),
+            (JudgeMode::PhigrosChallenge, 750_000),
+        ];
+        for (mode, score) in modes {
+            data.config.judge_mode = mode;
+            for path in [path, ":integrated"] {
+                let record = SimpleRecord {
+                    score,
+                    accuracy: 0.95,
+                    full_combo: false,
+                };
+                assert_eq!(data.update_chart_record(path, mode, record.clone()), (0, true));
+                assert_eq!(data.update_chart_record(path, mode, record), (score as u32, false));
+            }
+            data = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
+            assert_eq!(data.config.judge_mode, mode);
+        }
+        for (mode, score) in modes {
+            assert_eq!(data.chart_record(path, mode).unwrap().score, score);
+            assert_eq!(data.chart_record(":integrated", mode).unwrap().score, score);
+        }
+        assert_eq!(data.charts[0].record.as_ref().unwrap().score, 810_000);
+        let better = SimpleRecord {
+            score: 1_000_000,
+            accuracy: 1.,
+            full_combo: true,
+        };
+        assert_eq!(data.update_chart_record(path, JudgeMode::PhigrosChallenge, better), (750_000, true));
+        assert_eq!(data.chart_record(path, JudgeMode::Phigros).unwrap().score, 970_000);
+        data.forget_chart_records(path);
+        assert!(data.chart_record(path, JudgeMode::Phigros).is_none());
+        assert_eq!(data.chart_record(":integrated", JudgeMode::Phigros).unwrap().score, 970_000);
     }
 }

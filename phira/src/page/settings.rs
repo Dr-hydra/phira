@@ -15,6 +15,7 @@ use inputbox::InputBox;
 use macroquad::prelude::*;
 use once_cell::sync::Lazy;
 use prpr::{
+    config::JudgeMode,
     core::BOLD_FONT,
     ext::{open_url, poll_future, semi_white, LocalTask, RectExt, SafeTexture},
     log::{self, LogManager},
@@ -246,6 +247,10 @@ impl Page for SettingsPage {
         self.scroll.update(t);
         if changed {
             self.save_time = t;
+            if matches!(self.tabs.selected(), SettingListType::General) {
+                // The language can change while the settings page is open.
+                self.list_chart.judge_btn = ChartList::judge_button();
+            }
         }
         if t > self.save_time + Self::SAVE_TIME {
             save_data()?;
@@ -845,6 +850,7 @@ impl AudioList {
 }
 
 struct ChartList {
+    judge_btn: ChooseButton,
     show_acc_btn: DRectButton,
     ap_fc_indicator_btn: DRectButton,
     show_avg_fps_btn: DRectButton,
@@ -857,8 +863,18 @@ struct ChartList {
 }
 
 impl ChartList {
+    const MODES: [JudgeMode; 3] = [JudgeMode::Phira, JudgeMode::Phigros, JudgeMode::PhigrosChallenge];
+
+    fn judge_button() -> ChooseButton {
+        let current = get_data().config.judge_mode;
+        ChooseButton::new()
+            .with_options(Self::MODES.iter().map(|mode| mode.label().into_owned()).collect())
+            .with_selected(Self::MODES.iter().position(|mode| *mode == current).unwrap_or_default())
+    }
+
     pub fn new() -> Self {
         Self {
+            judge_btn: Self::judge_button(),
             show_acc_btn: DRectButton::new(),
             ap_fc_indicator_btn: DRectButton::new(),
             show_avg_fps_btn: DRectButton::new(),
@@ -871,13 +887,16 @@ impl ChartList {
         }
     }
 
-    pub fn top_touch(&mut self, _touch: &Touch, _t: f32) -> bool {
-        false
+    pub fn top_touch(&mut self, touch: &Touch, t: f32) -> bool {
+        self.judge_btn.top_touch(touch, t)
     }
 
     pub fn touch(&mut self, touch: &Touch, t: f32) -> Result<Option<bool>> {
         let data = get_data_mut();
         let config = &mut data.config;
+        if self.judge_btn.touch(touch, t) {
+            return Ok(Some(false));
+        }
         if self.show_acc_btn.touch(touch, t) {
             config.show_acc ^= true;
             return Ok(Some(true));
@@ -915,7 +934,12 @@ impl ChartList {
         Ok(None)
     }
 
-    pub fn update(&mut self, _t: f32) -> Result<bool> {
+    pub fn update(&mut self, t: f32) -> Result<bool> {
+        self.judge_btn.update(t);
+        if self.judge_btn.changed() {
+            get_data_mut().config.judge_mode = Self::MODES[self.judge_btn.selected()];
+            return Ok(true);
+        }
         Ok(false)
     }
 
@@ -933,6 +957,13 @@ impl ChartList {
 
         let data = get_data();
         let config = &data.config;
+        item! {
+            render_title(ui, tl!("item-judge-mode"), Some(tl!("item-judge-mode-sub")));
+            let mut chooser = rr;
+            chooser.x -= 0.20;
+            chooser.w += 0.20;
+            self.judge_btn.render(ui, chooser, t);
+        }
         item! {
             render_title(ui, tl!("item-show-acc"), None);
             render_switch(ui, rr, t, &mut self.show_acc_btn, config.show_acc);
@@ -969,6 +1000,7 @@ impl ChartList {
             render_title(ui, tl!("item-note-size"), None);
             self.size_slider.render(ui, rr, t, config.note_scale, format!("{:.3}", config.note_scale));
         }
+        self.judge_btn.render_top(ui, t, 1.);
         (w, h)
     }
 }

@@ -45,6 +45,8 @@ item-preferred-sample-rate = 首选采样率
 preferred-sample-rate-default = 系统默认
 item-audio-buffer-size = 音频缓冲区大小
 
+item-judge-mode = 判定模式
+item-judge-mode-sub = Phigros 成绩按模式单独保存在本地
 item-show-acc = 显示实时准度
 item-show-avg-fps = 显示平均帧率
 item-show-avg-fps-sub = 在结算界面显示平均帧率

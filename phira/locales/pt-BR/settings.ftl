@@ -27,6 +27,8 @@ item-sfx = Volume do efeito sonoro
 item-bgm = Volume da música de fundo
 item-cali = Ajustar deslocamento
 
+item-judge-mode = Modo de julgamento
+item-judge-mode-sub = Pontuações do Phigros salvas localmente por modo.
 item-show-acc = Mostre precisão em tempo real
 item-dc-pause = Toque duas vezes para pausar
 item-dhint = Destaque de notas simultâneas

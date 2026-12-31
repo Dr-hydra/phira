@@ -45,6 +45,8 @@ item-preferred-sample-rate = Preferred Sample Rate
 preferred-sample-rate-default = System Default
 item-audio-buffer-size = Audio Buffer Size
 
+item-judge-mode = Judgement mode
+item-judge-mode-sub = Phigros scores are saved locally for each mode.
 item-show-acc = Real-Time Accuracy
 item-show-avg-fps = Show AVG FPS
 item-show-avg-fps-sub = Display the average FPS on the results screen.
