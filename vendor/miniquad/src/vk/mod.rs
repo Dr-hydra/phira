@@ -1,29 +1,36 @@
-//! Native Vulkan implementation of miniquad's immediate graphics API.
-//! Each window thread owns a device. Copyable texture / buffer handles can thus
-//! be used from the legacy context-free methods without global raw pointers.
+//! Direct Vulkan implementation of miniquad's immediate graphics API.
+//! One context owns a graphics/present queue on the window thread. Resources
+//! referenced by queued commands are retired only after their last fence.
 use crate::Context;
+use ash::vk;
+use frame::{Frame, FRAMES_IN_FLIGHT};
+use memory::{Image, ImageHeap};
 use pipeline::PipelineState;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use shader::Program;
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use texture::GpuTexture;
 
 include!("../graphics_types.rs");
+mod bindings;
+mod device;
 mod draw;
+mod frame;
+mod memory;
 mod pipeline;
 mod shader;
 mod surface;
 mod target;
 mod texture;
 pub use draw::Buffer;
-use draw::Stream;
 use surface::Surface;
-use target::Target;
+pub use target::prepare_opaque_material;
+use target::{PassKey, Target};
 pub use texture::{FilterMode, Texture, TextureAccess, TextureFormat, TextureParams, TextureWrap};
 
 pub const ALPHA_CHANNEL: &str = "r";
 pub fn max_texture_size() -> u32 {
-    with_gpu(|g| g.device.limits().max_texture_dimension_2d)
+    with_gpu(|g| g.limits.max_image_dimension2_d)
 }
 
 thread_local! {
@@ -34,124 +41,46 @@ pub(crate) fn with_gpu<R>(f: impl FnOnce(&mut Gpu) -> R) -> R {
 }
 
 pub(crate) struct Gpu {
-    // End a pending render pass before dropping the encoder.
-    pass: Option<(usize, wgpu::RenderPass<'static>)>,
-    encoder: Option<wgpu::CommandEncoder>,
-    stream: Stream,
-    #[cfg(target_os = "android")]
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    entry: ash::Entry,
+    instance: ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: ash::Device,
+    can_use_storage: bool,
+    queue: vk::Queue,
+    limits: vk::PhysicalDeviceLimits,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    heap: Rc<ImageHeap>,
+    depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
+    cache: vk::PipelineCache,
+    compiler: Option<pipeline::Compiler>,
     #[cfg(target_os = "android")]
     vsync: bool,
     surface: Option<Surface>,
+    screen_source: Option<Rc<Image>>,
+    screen_clear: Option<(f32, f32, f32, f32)>,
+    frames: Vec<Frame>,
+    slot: usize,
+    recording: bool,
+    pass: Option<target::ActivePass>,
+    passes: HashMap<PassKey, vk::RenderPass>,
+    samplers: HashMap<(TextureWrap, FilterMode), vk::Sampler>,
     next_id: u32,
     shaders: Vec<Program>,
+    shader_cache: Vec<ShaderSource>,
     pipelines: Vec<PipelineState>,
+    handles: Vec<(usize, PipelineParams)>,
     targets: HashMap<usize, Target>,
     textures: HashMap<u32, GpuTexture>,
-    // Nonzero token identifying reads and writes still pending in the current encoder.
-    texture_epoch: u64,
     buffers: HashMap<u32, Vec<u8>>,
-    mipmap_pipeline: Option<wgpu::RenderPipeline>,
     pub(crate) capture_texture: u32,
 }
 
 impl Gpu {
-    fn new(instance: wgpu::Instance, surface: Option<wgpu::Surface<'static>>, vsync: bool) -> Self {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: surface.as_ref(),
-            force_fallback_adapter: false,
-        }))
-        .expect("Phira Vulkan needs a Vulkan-capable driver with presentation support");
-        let info = adapter.get_info();
-        let message = format!("Phira renderer: {:?} / {} ({})", info.backend, info.name, info.driver);
-        eprintln!("{}", message);
-        #[cfg(target_os = "android")]
-        unsafe {
-            #[link(name = "log")]
-            extern "C" {
-                fn __android_log_write(priority: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
-            }
-            let text = std::ffi::CString::new(message).unwrap();
-            __android_log_write(4, b"Phira\0".as_ptr().cast(), text.as_ptr());
-        }
-        let features = adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
-        let limits = wgpu::Limits::downlevel_defaults()
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("Phira Vulkan"),
-            required_features: features,
-            required_limits: limits,
-            ..Default::default()
-        }))
-        .expect("cannot create Vulkan device");
-        let surface = surface.map(|s| Surface::new(s, &adapter, &device, vsync));
-        let mut textures = HashMap::new();
-        textures.insert(
-            0,
-            GpuTexture::new(
-                &device,
-                &queue,
-                TextureParams {
-                    width: 1,
-                    height: 1,
-                    ..Default::default()
-                },
-                Some(&[255; 4]),
-            ),
-        );
-        Self {
-            pass: None,
-            encoder: None,
-            stream: Stream::new(&device, 1024 * 1024),
-            #[cfg(target_os = "android")]
-            instance,
-            adapter,
-            device,
-            queue,
-            #[cfg(target_os = "android")]
-            vsync,
-            surface,
-            next_id: 1,
-            shaders: vec![],
-            pipelines: vec![],
-            targets: HashMap::new(),
-            textures,
-            texture_epoch: 1,
-            buffers: HashMap::new(),
-            mipmap_pipeline: None,
-            capture_texture: 0,
-        }
-    }
-
     fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         id
-    }
-
-    fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
-        self.pass = None;
-        let device = &self.device;
-        self.encoder.get_or_insert_with(|| device.create_command_encoder(&Default::default()))
-    }
-
-    pub(crate) fn finish(&mut self) {
-        self.flush();
-        let _ = self.device.poll(wgpu::PollType::Wait);
-    }
-
-    pub(crate) fn flush(&mut self) {
-        self.pass = None;
-        if let Some(encoder) = self.encoder.take() {
-            self.stream.upload(&self.queue);
-            self.queue.submit([encoder.finish()]);
-            self.texture_epoch += 1;
-        }
     }
 }
 
@@ -180,17 +109,15 @@ impl Drop for GraphicsContext {
 }
 
 impl GraphicsContext {
-    /// The caller keeps the native handles alive until detach_surface.
+    /// The window must stay alive until detach_surface.
     pub(crate) unsafe fn new_vulkan(display: RawDisplayHandle, window: RawWindowHandle, vsync: bool) -> Self {
-        let instance = Self::instance();
-        let surface = Self::surface(&instance, display, window);
-        Self::init(Gpu::new(instance, Some(surface), vsync))
+        let vk = device::instance(Some(display));
+        let handle = ash_window::create_surface(&vk.0, &vk.1, display, window, None).expect("cannot create Vulkan surface");
+        Self::init(Gpu::new(vk, Some((handle, display, window)), vsync))
     }
-    fn instance() -> wgpu::Instance {
-        wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..Default::default()
-        })
+    #[cfg(test)]
+    fn instance() -> (ash::Entry, ash::Instance) {
+        device::instance(None)
     }
     fn init(gpu: Gpu) -> Self {
         GPU.with(|slot| *slot.borrow_mut() = Some(gpu));
@@ -208,25 +135,16 @@ impl GraphicsContext {
             scissor: Rect::default(),
         }
     }
-    unsafe fn surface(instance: &wgpu::Instance, display: RawDisplayHandle, window: RawWindowHandle) -> wgpu::Surface<'static> {
-        instance
-            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: display,
-                raw_window_handle: window,
-            })
-            .expect("cannot create Vulkan surface")
-    }
     #[cfg(target_os = "android")]
     pub(crate) unsafe fn attach_surface(&mut self, display: RawDisplayHandle, window: RawWindowHandle) {
         with_gpu(|g| {
-            let surface = Self::surface(&g.instance, display, window);
-            g.surface = Some(Surface::new(surface, &g.adapter, &g.device, g.vsync));
+            let handle = ash_window::create_surface(&g.entry, &g.instance, display, window, None).expect("cannot recreate Vulkan surface");
+            g.surface = Some(Surface::new(g, handle, g.vsync, display, window));
         })
     }
     pub(crate) fn detach_surface(&mut self) {
         with_gpu(|g| {
-            g.flush();
-            let _ = g.device.poll(wgpu::PollType::Wait);
+            g.finish();
             g.surface = None;
         });
     }
@@ -242,12 +160,52 @@ impl GraphicsContext {
     }
 }
 
+// Macroquad rebuilds logical handles on every chart load. Reuse immutable
+// modules by exact source and binding order. Keep only recent source text.
+struct ShaderSource {
+    vertex: Box<str>,
+    fragment: Box<str>,
+    meta: ShaderMeta,
+    storage: bool,
+    shader: Shader,
+}
+
 impl Shader {
     pub fn new(_ctx: &mut Context, vertex: &str, fragment: &str, meta: ShaderMeta) -> Result<Self, ShaderError> {
         with_gpu(|g| {
-            let program = Program::new(&g.device, vertex, fragment, meta)?;
+            if let Some(index) = g
+                .shader_cache
+                .iter()
+                .position(|s| s.storage == g.can_use_storage && s.vertex.as_ref() == vertex && s.fragment.as_ref() == fragment && s.meta == meta)
+            {
+                let hit = g.shader_cache.remove(index);
+                let shader = hit.shader;
+                g.shader_cache.push(hit);
+                return Ok(shader);
+            }
+            let program = Program::new(&g.device, vertex, fragment, meta.clone(), g.can_use_storage)?;
+            let limits = &g.limits;
+            if program.uniform_size() > limits.max_uniform_buffer_range as usize
+                || program.images.len()
+                    > limits
+                        .max_per_stage_descriptor_samplers
+                        .min(limits.max_per_stage_descriptor_sampled_images) as usize
+            {
+                return Err(ShaderError::LinkError("Material exceeds Vulkan uniform or sampler limits".into()));
+            }
+            let shader = Shader(g.shaders.len());
             g.shaders.push(program);
-            Ok(Shader(g.shaders.len() - 1))
+            if g.shader_cache.len() == 32 {
+                g.shader_cache.remove(0);
+            }
+            g.shader_cache.push(ShaderSource {
+                vertex: vertex.into(),
+                fragment: fragment.into(),
+                meta,
+                storage: g.can_use_storage,
+                shader,
+            });
+            Ok(shader)
         })
     }
 }
@@ -257,13 +215,19 @@ impl Pipeline {
     }
     pub fn with_params(_ctx: &mut Context, buffers: &[BufferLayout], attrs: &[VertexAttribute], shader: Shader, params: PipelineParams) -> Self {
         with_gpu(|g| {
-            let state = PipelineState::new(&g.device, shader, &g.shaders[shader.0], buffers, attrs, params);
-            g.pipelines.push(state);
-            Pipeline(g.pipelines.len() - 1)
+            // Logical handles can mutate their blend mode independently.
+            // Only their shader, vertex layout and native variants are shared.
+            let native = g.pipelines.iter().rposition(|p| p.matches(shader, buffers, attrs)).unwrap_or_else(|| {
+                let state = PipelineState::new(&g.device, shader, &g.shaders[shader.0], buffers, attrs, &g.memory_properties);
+                g.pipelines.push(state);
+                g.pipelines.len() - 1
+            });
+            g.handles.push((native, params));
+            Pipeline(g.handles.len() - 1)
         })
     }
     pub fn set_blend(&self, _ctx: &mut Context, blend: Option<BlendState>) {
-        with_gpu(|g| g.pipelines[self.0].params.color_blend = blend);
+        with_gpu(|g| g.handles[self.0].1.color_blend = blend);
     }
 }
 

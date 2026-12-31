@@ -2,8 +2,13 @@
 <#
 .SYNOPSIS
     Builds the ARM64 Vulkan library and packages a locally signed Android APK on Windows.
+.PARAMETER TestRendererOn
+    Run only the standalone Vulkan tests on this ADB serial. Does not install
+    or start the game. The test binary is removed after the run.
 .EXAMPLE
     ./scripts/build-android-vulkan.ps1 -Sdk C:\Android\Sdk
+.EXAMPLE
+    ./scripts/build-android-vulkan.ps1 -Sdk C:\Android\Sdk -TestRendererOn emulator-5554
 #>
 [CmdletBinding()]
 param(
@@ -12,7 +17,8 @@ param(
     [string] $Toolchain = 'stable',
     [string] $Output = "$PSScriptRoot/../dist/Phira-Vulkan-arm64-v8a.apk",
     [string] $CacheDir = "$env:LOCALAPPDATA/PhiraVulkan/android",
-    [string] $BaseApk
+    [string] $BaseApk,
+    [string] $TestRendererOn
 )
 $ErrorActionPreference = 'Stop'
 if (!$Sdk) { $Sdk = "$env:LOCALAPPDATA/Android/Sdk" }
@@ -35,7 +41,13 @@ $build = [Diagnostics.ProcessStartInfo]::new('cargo')
 $build.WorkingDirectory = [IO.Path]::GetFullPath("$PSScriptRoot/..")
 $build.UseShellExecute = $false
 if ($Toolchain) { $build.ArgumentList.Add("+$Toolchain") }
-foreach ($arg in @('build', '--release', '--locked', '--target', $triple, '--target-dir', $targetDir, '-p', 'phira', '--lib')) {
+$action = if ($TestRendererOn) {
+    $build.RedirectStandardOutput = $true
+    @('test', '-p', 'miniquad', '--no-run', '--message-format=json-render-diagnostics')
+} else {
+    @('build', '-p', 'phira')
+}
+foreach ($arg in ($action + @('--release', '--locked', '--target', $triple, '--target-dir', $targetDir, '--lib'))) {
     $build.ArgumentList.Add($arg)
 }
 $variables = @{
@@ -58,6 +70,30 @@ $variables = @{
 if ($cmake) { $variables.PATH = "$bin;$cmake\bin;$env:PATH" }
 foreach ($entry in $variables.GetEnumerator()) { $build.Environment[$entry.Key] = $entry.Value }
 $process = [Diagnostics.Process]::Start($build)
+if ($TestRendererOn) {
+    # Select the executable Cargo actually built, even if older binaries remain.
+    $testBinary = $null
+    while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+        $message = ConvertFrom-Json -InputObject $line
+        if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'miniquad' -and $message.profile.test -and $message.executable) {
+            $testBinary = $message.executable
+        }
+    }
+}
 $process.WaitForExit()
 if ($process.ExitCode -ne 0) { throw "Android build failed with exit code $($process.ExitCode)" }
+if ($TestRendererOn) {
+    if (!$testBinary) { throw 'Cargo returned no miniquad test executable.' }
+    $adb = if (Get-Command adb -ErrorAction SilentlyContinue) { 'adb' } else { "$Sdk/platform-tools/adb.exe" }
+    $remote = '/data/local/tmp/phira-vk-' + [Guid]::NewGuid().ToString('N')
+    try {
+        & $adb -s $TestRendererOn push $testBinary $remote
+        if ($LASTEXITCODE) { throw 'ADB could not copy the Vulkan tests.' }
+        & $adb -s $TestRendererOn shell "chmod 700 $remote && $remote --include-ignored --test-threads=1 --nocapture"
+        if ($LASTEXITCODE) { throw "Android Vulkan tests failed with exit code $LASTEXITCODE" }
+    } finally {
+        & $adb -s $TestRendererOn shell rm -f $remote
+    }
+    return
+}
 & "$PSScriptRoot/package-android-vulkan.ps1" -Sdk $Sdk -Library "$targetDir/$triple/release/libphira.so" -Output $Output -CacheDir $CacheDir -BaseApk $BaseApk

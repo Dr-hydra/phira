@@ -124,11 +124,11 @@ impl Effect {
         for u in &uniforms {
             add_uniform(u.uniform_pair());
         }
-        Ok(Self {
-            time_range,
-            t: f64::NEG_INFINITY,
-            defaults,
-            material: load_material(
+        // RPE variables come from a HashMap. Stable layout lets repeated
+        // loads reuse exactly the same compiled material and descriptors.
+        new_uniforms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let load = || {
+            load_material(
                 VERTEX_SHADER,
                 shader,
                 MaterialParams {
@@ -136,7 +136,17 @@ impl Effect {
                     textures: vec!["screenTexture".to_owned()],
                     ..Default::default()
                 },
-            )?,
+            )
+        };
+        #[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+        let material = miniquad::prepare_opaque_material(load)?;
+        #[cfg(not(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
+        let material = load()?;
+        Ok(Self {
+            time_range,
+            t: f64::NEG_INFINITY,
+            defaults,
+            material,
             uniforms,
             global,
         })
@@ -177,6 +187,12 @@ impl Effect {
         let vp = get_viewport();
         self.material.set_uniform("UVScale", vec2(vp.2 as _, vp.3 as _) / screen_dim);
 
+        #[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+        if self.global {
+            // GameScene supplies the identity model and a full-frame camera
+            // here. Local effects may be transformed or letterboxed.
+            target.output().render_pass.fullscreen_effect();
+        }
         gl_use_material(self.material);
         let top = 1. / if self.global { screen_aspect() } else { res.aspect_ratio };
         draw_rectangle(-1., -top, 2., top * 2., WHITE);

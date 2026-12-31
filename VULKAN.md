@@ -1,6 +1,6 @@
 # Phira Vulkan
 
-本分支在 Android、Windows 和桌面 Linux 使用 wgpu 的 Vulkan 后端。应用名为 Phira Vulkan，安卓包名为 `org.phira.vulkan`，可以与原版共存。安装包只含 `arm64-v8a`，需要 Android 7.0 或更新版本以及可用的 Vulkan 图形驱动。游戏不会自动退回 OpenGL。
+本分支在 Android、Windows 和桌面 Linux 上通过 Rust 的 `ash` 绑定直接调用 Vulkan。应用名为 Phira Vulkan，安卓包名为 `org.phira.vulkan`，可以与原版共存。安装包只含 `arm64-v8a`，需要 Android 7.0 或更新版本以及可用的 Vulkan 图形驱动。游戏不会自动退回 OpenGL。
 
 ## 在 Windows 构建 APK
 
@@ -25,27 +25,37 @@ adb -s $serial shell am start -W -n org.phira.vulkan/org.flos.phira.MainActivity
 adb -s $serial logcat -d -s Phira:I | Select-String 'Phira renderer: Vulkan'
 ```
 
-启动后检查日志中的设备名。进入本地曲库导入含视频的谱面，检查视频、音符、粒子、文字及判定线的位置，并确认切到后台再恢复后可以继续操作。
+启动后检查日志中的设备名和 `(ash, driver …)` 标识。进入本地曲库导入含视频的谱面，检查视频、音符、粒子、文字及判定线的位置，并确认切到后台再恢复后可以继续操作。分别在低画质开关的两个状态下进入游戏。关闭低画质会启用 MSAA，需额外检查带自定义特效的谱面、暂停菜单和全屏提示框。
 
 ```powershell
 cargo +stable test --locked -p phira -p prpr --lib --features video
 cargo +stable test --locked -p miniquad --lib
-# 在具有 Vulkan 设备的环境中额外验证 MSAA、裁剪、绘制顺序和像素读回
-cargo +stable test --locked -p miniquad --lib -- --include-ignored
+# 在具有 Vulkan 设备的环境中额外验证 MSAA、模板裁剪、查表、绘制顺序和像素读回
+cargo +stable test --locked -p miniquad --lib -- --include-ignored --test-threads=1
+# 检查 Android 渲染后端的直接依赖
+cargo +stable tree --locked -p miniquad --target aarch64-linux-android --depth 1
+# 直接在指定的 ARM64 安卓设备上运行同一套离屏测试，无需安装或启动游戏
+./scripts/build-android-vulkan.ps1 -Sdk C:\Android\Sdk -TestRendererOn $serial
 ```
 
 ## 实现范围
 
 - `vendor/miniquad` 基于 [Mivik/prpr-miniquad 138679c](https://github.com/Mivik/prpr-miniquad/tree/138679c)，保留原 MIT / Apache-2.0 许可证。工作区的 Cargo patch 让 macroquad 和 prpr 共用同一份渲染上下文。
-- `src/vk` 负责 Vulkan 设备、窗口呈现、纹理、模板缓冲、MSAA 和后处理。离屏目标保留原有纹理坐标方向，呈现时翻转一次。视频亮度与色度平面各用一张 R8 纹理。
-- 着色器转换覆盖游戏内置材质及常用 GLSL ES 1.00 谱面写法。第三方着色器使用特殊预处理、扩展指令或不受支持的 GLSL 语法时可能无法加载。
+- `src/vk` 负责 Vulkan 设备、窗口呈现、纹理、模板缓冲、MSAA 和后处理。离屏目标保留原有纹理坐标方向，呈现时翻转一次。视频亮度与色度平面各用一张 R8 纹理。Android 重建窗口时保留设备和游戏资源，按交换链图像分配呈现信号量。
+- `shader.rs` 把游戏内置材质和谱面常用的 GLSL ES 1.00 写法转换为 Vulkan GLSL，使用 Naga 验证并生成 SPIR-V。在设备支持时，`shader/lookup.rs` 将满足条件的大型常量分支树转换成只读查表。转换条件不满足时沿用原着色器。第三方着色器使用特殊预处理、扩展指令或不受支持的 GLSL 语法时可能无法加载。
 - 其他平台沿用上游图形后端。此构建使用公开源码，没有启用上游私有构建选项。
 
 ## 性能与回归测试
 
 Vulkan 以单位矩形绘制仿射音符。每个实例传入 44 字节的中心、半轴、UV 和颜色，同一图层与纹理的实例保持插入顺序，单次最多绘制 32,768 个。透视四边形按原位置穿插绘制。装饰音符的局部参数在首次绘制后缓存，判定线变换、遮挡、翻转和颜色仍逐帧计算。带动画、倾斜、淡入淡出或控制曲线的场景走通用路径。
 
-后端复用图像绑定组和动态偏移 uniform，按需扩展流式缓冲区。采样过的图像在更新前提交已有工作，防止前一个批次读到新纹理。纹理删除、更换视图或采样状态变化时会清理对应缓存。
+后端轮换使用两组命令缓冲区、描述符池和持续映射的上传内存。每组资源在对应的栅栏完成后才复用。音符实例直接从批次写入上传内存，容量不足时追加新页。纹理采样、更新和读回之间使用显式屏障。删除或替换的资源会保留到最后一次引用它们的提交完成。
+
+后处理按需启用深度和模板附件。MSAA 在绘制通道中直接解析到当前输出纹理，避免部分 Adreno 设备上单独空通道解析导致的黑屏。完整覆盖目标的全局特效可省去旧颜色读取。全屏不透明输出可直接交给呈现通道，后续还有界面叠加时再复制到屏幕缓冲。独立视口和离屏预览仍走常规合成。
+
+载入谱面时，后台线程提前创建特效使用的颜色管线。首次绘制时若编译尚未完成，渲染线程会等待对应结果。相同着色器源码、资源布局和顶点输入可以复用已编译管线。对包含纹理采样的简单计数循环，只有在验证过的中间表示中能证明整段着色器的每个循环都有固定上限时，才会省去额外的循环计数器。分支查表和循环优化均保留原始分辨率与浮点精度，驱动编译路径变化可能产生少量色阶差异。
+
+默认日志保留 Naga 的警告和错误，避免在加载大型着色器时逐条输出表达式解析过程。排查编译问题时可以显式设置 `RUST_LOG=naga=debug,info`，恢复详细输出。测量载入耗时前应撤销这个调试设置。
 
 用 Python 3.10+ 生成可导入的静音压力谱。脚本只使用标准库，默认输出到 `benchmark-charts` 并跳过同名文件。
 

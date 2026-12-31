@@ -131,10 +131,13 @@ impl Renderer {
             ctx.apply_scissor_rect(x, height - (y + h), w, h);
         }
         ctx.apply_uniforms(mvp);
+        ctx.apply_bindings(&self.bindings);
         for chunk in instances.chunks(CHUNK) {
-            self.bindings.vertex_buffers[1].update(ctx, chunk);
-            ctx.apply_bindings(&self.bindings);
-            ctx.draw(0, 6, chunk.len() as i32);
+            // Instance is repr(C), containing ten f32s and four u8s, with
+            // no padding. Upload directly from this batch into the frame.
+            const { assert!(size_of::<Instance>() == 44) };
+            let bytes = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), std::mem::size_of_val(chunk)) };
+            ctx.draw_with_vertex_stream(0, 6, chunk.len() as i32, 1, bytes);
         }
         ctx.end_render_pass();
     }

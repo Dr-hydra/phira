@@ -1,7 +1,5 @@
 use super::*;
-#[path = "bindings.rs"]
-mod bindings;
-use std::{mem, ops::Range, slice};
+use std::{mem, slice};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Buffer {
@@ -57,123 +55,33 @@ impl Buffer {
     }
 }
 
-// A pass can span multiple logical batches. Never reuse this state across
-// a native render pass boundary, including a mid-frame submission.
 #[derive(Default)]
-struct PassState {
-    pipeline: Option<wgpu::RenderPipeline>,
-    stencil: u32,
+pub(super) struct DrawState {
+    pipeline: vk::Pipeline,
+    stencil: Option<(u32, u32)>,
     viewport: Option<(i32, i32, i32, i32)>,
     scissor: Option<(i32, i32, i32, i32)>,
-    uniforms: Option<Range<usize>>,
-    index: Option<wgpu::IndexFormat>,
-    whole_vertex: bool,
+    index: Option<(vk::Buffer, vk::IndexType)>,
+    whole_vertex: vk::Buffer,
+    images: vk::DescriptorSet,
+    image_keys: Vec<bindings::ImageKey>,
+    uniforms: Vec<u8>,
+    packed: Vec<u8>,
 }
 
-// A single upload per submission. Each draw references a separate region:
-// macroquad reuses and overwrites its logical buffers several times per frame.
-pub(super) struct Stream {
-    buffer: wgpu::Buffer,
-    bytes: Vec<u8>,
-    align: usize,
-    state: PassState,
-    uniform_groups: HashMap<usize, wgpu::BindGroup>,
-    images: bindings::ImageCache,
+impl DrawState {
+    pub fn begin(&mut self) {
+        self.pipeline = vk::Pipeline::null();
+        self.stencil = None;
+        self.viewport = None;
+        self.scissor = None;
+        self.index = None;
+        self.whole_vertex = vk::Buffer::null();
+        self.images = vk::DescriptorSet::null();
+        self.uniforms.clear();
+    }
 }
-impl Stream {
-    fn buffer(device: &wgpu::Device, size: usize) -> wgpu::Buffer {
-        use wgpu::BufferUsages as Usage;
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Phira dynamic geometry and uniforms"),
-            size: size as u64,
-            usage: Usage::COPY_DST | Usage::INDEX | Usage::VERTEX | Usage::UNIFORM,
-            mapped_at_creation: false,
-        })
-    }
-    pub fn new(device: &wgpu::Device, size: usize) -> Self {
-        Self {
-            buffer: Self::buffer(device, size),
-            state: PassState::default(),
-            uniform_groups: HashMap::new(),
-            images: bindings::ImageCache::default(),
-            bytes: Vec::new(),
-            align: device.limits().min_uniform_buffer_offset_alignment as usize,
-        }
-    }
-    pub fn begin_pass(&mut self) {
-        self.state = PassState::default();
-        self.images.begin_pass();
-    }
-    pub fn invalidate_texture(&mut self, id: u32) {
-        self.images.invalidate(id);
-    }
-    fn grow(&mut self, device: &wgpu::Device, required: usize) {
-        // Double on cumulative overflow, even when each batch would fit alone.
-        // Above 16 MiB keep submitting chunks unless a single draw needs more.
-        let current = self.buffer.size() as usize;
-        let size = (current * 2)
-            .min(16 * 1024 * 1024)
-            .max(required.next_power_of_two())
-            .min(device.limits().max_buffer_size as usize);
-        if current < size {
-            self.buffer = Self::buffer(device, size);
-            self.uniform_groups.clear();
-        }
-    }
-    fn bind_uniforms(
-        &mut self,
-        pass: &mut wgpu::RenderPass<'_>,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        program: &Program,
-        uniforms: &[u8],
-    ) {
-        let size = program.uniform_size();
-        let tail = self.bytes.len();
-        let offset = tail.next_multiple_of(self.align);
-        self.bytes.resize(offset + size, 0);
-        program.pack_into(uniforms, &mut self.bytes[offset..]);
-        if let Some(previous) = &self.state.uniforms {
-            if self.bytes[previous.clone()] == self.bytes[offset..] {
-                self.bytes.truncate(tail);
-                return;
-            }
-        }
-        self.state.uniforms = Some(offset..offset + size);
 
-        // All explicit group 0 layouts have one dynamic uniform binding. Only
-        // the size of the shader's std140 block changes across materials.
-        let buffer = &self.buffer;
-        let group = self.uniform_groups.entry(size).or_insert_with(|| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Phira uniforms"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(size as u64),
-                    }),
-                }],
-            })
-        });
-        pass.set_bind_group(0, &*group, &[offset as u32]);
-    }
-    fn push(&mut self, data: &[u8], align: usize) -> Range<u64> {
-        let offset = self.bytes.len().next_multiple_of(align);
-        self.bytes.resize(offset, 0);
-        self.bytes.extend_from_slice(data);
-        offset as u64..self.bytes.len() as u64
-    }
-    pub fn upload(&mut self, queue: &wgpu::Queue) {
-        if !self.bytes.is_empty() {
-            self.bytes.resize(self.bytes.len().next_multiple_of(4), 0);
-            queue.write_buffer(&self.buffer, 0, &self.bytes);
-            self.bytes.clear();
-        }
-    }
-}
 impl GraphicsContext {
     pub fn apply_viewport(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.viewport = Rect(x, y, w, h);
@@ -206,6 +114,18 @@ impl GraphicsContext {
         }
     }
     pub fn draw(&self, base: i32, count: i32, instances: i32) {
+        self.draw_inner(base, count, instances, None);
+    }
+
+    /// Provide transient vertex data for just this draw. No copy is retained
+    /// in the logical buffer, which avoids staging large note batches twice.
+    pub fn draw_with_vertex_stream(&self, base: i32, count: i32, instances: i32, slot: usize, data: &[u8]) {
+        let binding = &self.bindings.as_ref().expect("draw without bindings").vertex_buffers[slot];
+        assert!(data.len() <= binding.size);
+        self.draw_inner(base, count, instances, Some((slot, data)));
+    }
+
+    fn draw_inner(&self, base: i32, count: i32, instances: i32, stream: Option<(usize, &[u8])>) {
         if count <= 0 || instances <= 0 {
             return;
         }
@@ -214,92 +134,177 @@ impl GraphicsContext {
         let Rect(x, y, w, h) = self.viewport;
         let Rect(sx, sy, sw, sh) = self.scissor;
         with_gpu(|g| {
-            let target = &g.targets[&self.target];
-            let samples = target.color.sample_count();
-            let opaque = target.opaque();
-            let left = sx.max(0);
-            let top = sy.max(0);
-            let right = sx.saturating_add(sw).min(target.color.width() as i32);
-            let bottom = sy.saturating_add(sh).min(target.color.height() as i32);
+            if self.target == 0 {
+                g.materialize_screen();
+            }
+            let target = g.targets.get_mut(&self.target).unwrap();
+            let fullscreen = mem::take(&mut target.full_coverage);
+
+            let (left, top) = (sx.max(0), sy.max(0));
+            let right = sx.saturating_add(sw).min(target.color.width as i32);
+            let bottom = sy.saturating_add(sh).min(target.color.height as i32);
             if w <= 0 || h <= 0 || right <= left || bottom <= top {
                 return;
             }
+            let samples = target.color.samples;
+            let opaque = target.opaque();
+            let (pipe, params) = g.handles[pipe];
             let shader = g.pipelines[pipe].shader.0;
-            let stride = g.pipelines[pipe].vertex_stride().filter(|_| bindings.vertex_buffers.len() == 1);
-            let required = bindings
-                .vertex_buffers
-                .iter()
-                .chain([&bindings.index_buffer])
-                .map(|b| g.buffers[&b.id].len().next_multiple_of(4))
-                .sum::<usize>()
-                + g.shaders[shader].uniform_size()
-                + g.stream.align
-                + stride.unwrap_or(0);
-            if g.stream.bytes.len() + required > g.stream.buffer.size() as usize {
-                g.flush();
-                g.stream.grow(&g.device, required);
-            }
-            g.begin(self.target, PassAction::Nothing);
-            let pipeline = &mut g.pipelines[pipe];
-            let reference = pipeline.params.stencil_test.map_or(0, |s| s.front.test_ref as u32);
-            let program = &g.shaders[shader];
-            let pass = &mut g.pass.as_mut().unwrap().1;
-            let stream = &mut g.stream;
-            let state = &mut stream.state;
-            let native = pipeline.get(&g.device, program, samples, opaque);
-            if state.pipeline.as_ref() != Some(native) {
-                pass.set_pipeline(native);
-                state.pipeline = Some(native.clone());
-            }
-            if state.stencil != reference {
-                pass.set_stencil_reference(reference);
-                state.stencil = reference;
-            }
-            let viewport = (x, y, w, h);
-            if state.viewport != Some(viewport) {
-                pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0., 1.);
-                state.viewport = Some(viewport);
-            }
-            let scissor = (left, top, right, bottom);
-            if state.scissor != Some(scissor) {
-                pass.set_scissor_rect(left as u32, top as u32, (right - left) as u32, (bottom - top) as u32);
-                state.scissor = Some(scissor);
-            }
-            stream.bind_uniforms(pass, &g.device, &pipeline.uniforms, program, &self.uniforms);
-            stream
-                .images
-                .bind(pass, &g.device, &pipeline.images, &g.textures, g.texture_epoch, &bindings.images, &program.images);
-
-            // Macroquad uses one vertex stream for most draws. Bind the whole
-            // buffer once, advancing the draw offsets instead of rebinding slices.
-            let base_vertex = if let Some(stride) = stride {
-                let range = stream.push(&g.buffers[&bindings.vertex_buffers[0].id], stride);
-                if !stream.state.whole_vertex {
-                    pass.set_vertex_buffer(0, stream.buffer.slice(..));
-                    stream.state.whole_vertex = true;
+            let depth = params.depth_write || params.depth_test != Comparison::Always || params.stencil_test.is_some();
+            // On tiled GPUs a clear can start an opaque pass without
+            // fetching every old pixel. Preserve alpha=1 on RGB8 storage.
+            let replace = fullscreen
+                && opaque
+                && !depth
+                && !g.shaders[shader].may_discard
+                && params.color_blend.is_none()
+                && params.color_write == (true, true, true, true)
+                && (x, y, w, h) == (0, 0, target.color.width as i32, target.color.height as i32)
+                && (left, top, right, bottom) == (0, 0, w, h);
+            // A read of a previous render target (or a freshly updated atlas)
+            // needs a barrier outside the native render pass. Ordinary draws
+            // leave the pass open and skip redundant layout transitions.
+            for i in 0..g.shaders[shader].images.len() {
+                let slot = g.shaders[shader].images[i];
+                let id = bindings.images.get(slot).map_or(0, |t| t.texture);
+                let texture = g.textures.get(&id).unwrap_or_else(|| &g.textures[&0]);
+                if texture.image.layout.get() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                    let image = texture.image.clone();
+                    g.transition(&image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                 }
-                (range.start / stride as u64) as i32
+            }
+            g.begin(self.target, replace.then_some((0., 0., 0., 1.)), depth);
+            let pass = g.pass.as_ref().unwrap();
+            let pipeline = &mut g.pipelines[pipe];
+            let program = &g.shaders[shader];
+            let device = &g.device;
+            let props = &g.memory_properties;
+            let frame = &mut g.frames[g.slot];
+            let state = &mut frame.state;
+            let cmd = frame.cmd;
+            let native = pipeline.get(program, params, samples, opaque, pass.native, g.cache, pass.depth);
+            let switched = state.pipeline != native;
+            unsafe {
+                if switched {
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, native);
+                    state.pipeline = native;
+                }
+                if let Some(stencil) = params.stencil_test {
+                    let refs = (stencil.front.test_ref as u32, stencil.back.test_ref as u32);
+                    if state.stencil != Some(refs) {
+                        if refs.0 == refs.1 {
+                            device.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, refs.0);
+                        } else {
+                            device.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT, refs.0);
+                            device.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::BACK, refs.1);
+                        }
+                        state.stencil = Some(refs);
+                    }
+                }
+                if state.viewport != Some((x, y, w, h)) {
+                    let viewport = vk::Viewport {
+                        x: x as f32,
+                        y: y as f32,
+                        width: w as f32,
+                        height: h as f32,
+                        min_depth: 0.,
+                        max_depth: 1.,
+                    };
+                    device.cmd_set_viewport(cmd, 0, &[viewport]);
+                    state.viewport = Some((x, y, w, h));
+                }
+                if state.scissor != Some((left, top, right, bottom)) {
+                    let scissor = vk::Rect2D {
+                        offset: vk::Offset2D { x: left, y: top },
+                        extent: vk::Extent2D {
+                            width: (right - left) as u32,
+                            height: (bottom - top) as u32,
+                        },
+                    };
+                    device.cmd_set_scissor(cmd, 0, &[scissor]);
+                    state.scissor = Some((left, top, right, bottom));
+                }
+            }
+            let layout = pipeline.layout;
+            let size = program.uniform_size();
+            state.packed.resize(size, 0);
+            program.pack_into(&self.uniforms, &mut state.packed);
+            if state.packed != state.uniforms {
+                let (buffer, offset) = frame
+                    .geometry
+                    .push(device, props, &state.packed, g.limits.min_uniform_buffer_offset_alignment as usize);
+                let set = frame.descriptors.uniform(pipeline.uniforms, buffer, size);
+                unsafe {
+                    device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[offset as u32]);
+                }
+                mem::swap(&mut state.uniforms, &mut state.packed);
+            }
+            if !program.images.is_empty() {
+                state.image_keys.clear();
+                for &slot in &program.images {
+                    let id = bindings.images.get(slot).map_or(0, |t| t.texture);
+                    let images = &g.textures;
+                    let image = images.get(&id).unwrap_or_else(|| &images[&0]);
+                    state.image_keys.push((image.image.view, image.sampler));
+                }
+                let set = frame.descriptors.images(pipeline.images, &state.image_keys);
+                if state.images != set {
+                    unsafe {
+                        device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 1, &[set], &[]);
+                    }
+                    state.images = set;
+                }
+            }
+            if let Some(set) = pipeline.lookup_set.filter(|_| switched) {
+                unsafe {
+                    device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 2, &[set], &[]);
+                }
+            }
+            let stride = pipeline
+                .vertex_stride()
+                .filter(|_| bindings.vertex_buffers.len() == 1 && stream.is_none());
+            let base_vertex = if let Some(stride) = stride {
+                let (buffer, offset) = frame.geometry.push(device, props, &g.buffers[&bindings.vertex_buffers[0].id], stride);
+                if state.whole_vertex != buffer {
+                    unsafe {
+                        device.cmd_bind_vertex_buffers(cmd, 0, &[buffer], &[0]);
+                    }
+                    state.whole_vertex = buffer;
+                }
+                (offset / stride as u64) as i32
             } else {
                 for (slot, vertex) in bindings.vertex_buffers.iter().enumerate() {
-                    let range = stream.push(&g.buffers[&vertex.id], 4);
-                    pass.set_vertex_buffer(slot as u32, stream.buffer.slice(range));
+                    let bytes = match stream {
+                        Some((index, data)) if index == slot => data,
+                        _ => &g.buffers[&vertex.id],
+                    };
+                    let (buffer, offset) = frame.geometry.push(device, props, bytes, 4);
+                    unsafe {
+                        device.cmd_bind_vertex_buffers(cmd, slot as u32, &[buffer], &[offset]);
+                    }
                 }
-                stream.state.whole_vertex = false;
+                state.whole_vertex = vk::Buffer::null();
                 0
             };
             let ib = bindings.index_buffer;
-            let range = stream.push(&g.buffers[&ib.id], 4);
+            let indices = &g.buffers[&ib.id];
             let (format, index_size) = if ib.index == Some(IndexType::Int) {
-                (wgpu::IndexFormat::Uint32, 4)
+                (vk::IndexType::UINT32, 4)
             } else {
-                (wgpu::IndexFormat::Uint16, 2)
+                (vk::IndexType::UINT16, 2)
             };
-            if stream.state.index != Some(format) {
-                pass.set_index_buffer(stream.buffer.slice(..), format);
-                stream.state.index = Some(format);
+            assert!(base >= 0 && (base as usize + count as usize) <= indices.len() / index_size, "index draw out of bounds");
+            let (buffer, offset) = frame.geometry.push(device, props, indices, 4);
+            if state.index != Some((buffer, format)) {
+                unsafe {
+                    device.cmd_bind_index_buffer(cmd, buffer, 0, format);
+                }
+                state.index = Some((buffer, format));
             }
-            let first = (range.start / index_size) as u32 + base as u32;
-            pass.draw_indexed(first..first + count as u32, base_vertex, 0..instances as u32);
+            let first = (offset as usize / index_size) as u32 + base as u32;
+            unsafe {
+                device.cmd_draw_indexed(cmd, count as u32, instances as u32, first, base_vertex, 0);
+            }
         });
     }
 }
@@ -310,10 +315,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
-    fn reused_bind_groups_track_uploads_samplers_and_replaced_views() {
+    fn reused_descriptor_sets_track_uploads_samplers_and_replaced_views() {
         let mut ctx = GraphicsContext::init(Gpu::new(GraphicsContext::instance(), None, false));
         // Exercise a cumulative overflow, not just a single oversized batch.
-        with_gpu(|g| g.stream = Stream::new(&g.device, 512));
+        with_gpu(|g| {
+            g.frames[g.slot].geometry = memory::UploadArena::new(
+                vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER,
+                512,
+            )
+        });
         let mut src = Texture::from_rgba8(&mut ctx, 2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]);
         src.set_min_mag_filter(FilterMode::Nearest);
         let dst = Texture::new_render_texture(
@@ -325,20 +335,29 @@ mod tests {
             },
         );
         let target = RenderPass::new(&mut ctx, dst, None);
-        let shader = Shader::new(
-            &mut ctx,
-            "attribute vec2 pos; void main() { gl_Position = vec4(pos,0.,1.); }",
-            "uniform sampler2D img; uniform float alpha; void main() { gl_FragColor = vec4(texture2D(img,vec2(0.375,0.5)).rgb,alpha); }",
-            ShaderMeta {
-                images: vec!["img".into()],
-                uniforms: UniformBlockLayout {
-                    uniforms: vec![UniformDesc::new("alpha", UniformType::Float1)],
+        let make_shader = |ctx: &mut Context| {
+            Shader::new(
+                ctx,
+                "attribute vec2 pos; void main() { gl_Position = vec4(pos,0.,1.); }",
+                "uniform sampler2D img; uniform float alpha; void main() { gl_FragColor = vec4(texture2D(img,vec2(0.375,0.5)).rgb,alpha); }",
+                ShaderMeta {
+                    images: vec!["img".into()],
+                    uniforms: UniformBlockLayout {
+                        uniforms: vec![UniformDesc::new("alpha", UniformType::Float1)],
+                    },
                 },
-            },
-        )
-        .unwrap();
-        let pipelines =
-            [(); 2].map(|_| Pipeline::new(&mut ctx, &[BufferLayout::default()], &[VertexAttribute::new("pos", VertexFormat::Float2)], shader));
+            )
+            .unwrap()
+        };
+        let pipelines = [(); 2].map(|_| {
+            let shader = make_shader(&mut ctx);
+            Pipeline::new(&mut ctx, &[BufferLayout::default()], &[VertexAttribute::new("pos", VertexFormat::Float2)], shader)
+        });
+        pipelines[0].set_blend(&mut ctx, Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::Zero)));
+        with_gpu(|g| {
+            assert_eq!((g.shaders.len(), g.pipelines.len(), g.handles.len()), (1, 1, 2));
+            assert!(g.handles[pipelines[1].0].1.color_blend.is_none());
+        });
         let bindings = Bindings {
             vertex_buffers: vec![Buffer::immutable(&mut ctx, BufferType::VertexBuffer, &[-1f32, -1., 3., -1., -1., 3.])],
             index_buffer: Buffer::immutable(&mut ctx, BufferType::IndexBuffer, &[2u16, 0, 1, 2]),
@@ -352,7 +371,7 @@ mod tests {
             ctx.apply_uniforms(&1f32);
             ctx.draw(1, 3, 1);
         }
-        with_gpu(|g| assert!(g.stream.buffer.size() > 512));
+        with_gpu(|g| assert!(g.frames[g.slot].geometry.capacity() > 512));
         src.set_min_mag_filter(FilterMode::Linear);
         ctx.apply_scissor_rect(1, 0, 1, 1);
         ctx.draw(1, 3, 1);

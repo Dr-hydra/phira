@@ -1,6 +1,6 @@
 use std::{error::Error, fmt::Display};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UniformType {
     /// One 32-bit wide float (equivalent to `f32`)
     Float1,
@@ -39,14 +39,14 @@ impl UniformType {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct UniformDesc {
     name: String,
     uniform_type: UniformType,
     array_count: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct UniformBlockLayout {
     pub uniforms: Vec<UniformDesc>,
 }
@@ -65,7 +65,7 @@ impl UniformDesc {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ShaderMeta {
     pub uniforms: UniformBlockLayout,
     pub images: Vec<String>,
@@ -167,7 +167,7 @@ impl Default for VertexStep {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BufferLayout {
     pub stride: i32,
     pub step_func: VertexStep,
@@ -184,7 +184,7 @@ impl Default for BufferLayout {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VertexAttribute {
     pub name: &'static str,
     pub format: VertexFormat,

@@ -190,6 +190,12 @@ pub fn set_crash_record(record: CrashRecord) {
     }
 }
 
+fn default_filter() -> EnvFilter {
+    // Naga logs overload resolution for individual GLSL expressions. Sending
+    // those through both logcat and the file writer can dominate chart load.
+    EnvFilter::try_new("hyper=info,rustls=info,naga=warn,debug").unwrap()
+}
+
 pub fn register_with_dir(dir: impl AsRef<Path>) {
     // Failing to set up file logging must never keep the game from starting;
     // console logging through CustomLayer still works without a manager.
@@ -202,7 +208,7 @@ pub fn register_with_dir(dir: impl AsRef<Path>) {
     let filter = if std::env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
     } else {
-        EnvFilter::try_new("hyper=info,rustls=info,debug").unwrap()
+        default_filter()
     };
     let subscriber = tracing_subscriber::registry().with(CustomLayer).with(FileLayer { manager }).with(filter);
     let _ = subscriber.try_init();
@@ -379,6 +385,17 @@ mod tests {
     use std::io::{Cursor, Read};
     use tempfile::tempdir;
     use zip::ZipArchive;
+
+    #[test]
+    fn default_filter_keeps_shader_warnings_and_game_debug_events() {
+        use tracing_subscriber::prelude::*;
+        let subscriber = tracing_subscriber::registry().with(super::default_filter());
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "naga::valid::expression", tracing::Level::DEBUG));
+            assert!(tracing::enabled!(target: "naga::front::glsl", tracing::Level::WARN));
+            assert!(tracing::enabled!(target: "prpr::scene::loading", tracing::Level::DEBUG));
+        });
+    }
 
     #[test]
     fn appends_lines_to_the_daily_file() {

@@ -1,35 +1,73 @@
 //! Adapt the GLSL ES 1.00 material API used by macroquad and chart files to Vulkan.
 //! Naga compiles the translated GLSL. Keep the metadata's binding order even if
 //! only a subset of the supplied textures and uniforms occur in the shaders.
-use super::{ShaderError, ShaderMeta, ShaderType, UniformDesc, UniformType};
+use super::{vk, ShaderError, ShaderMeta, ShaderType, UniformDesc, UniformType};
+use naga::{back::spv, proc::BoundsCheckPolicy::Restrict};
 use regex::{Captures, Regex};
-use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::LazyLock};
+use std::{collections::HashMap, fmt::Write, sync::LazyLock};
+
+mod lookup;
+mod loops;
 
 pub(super) struct Program {
-    pub vertex: wgpu::ShaderModule,
-    pub fragment: wgpu::ShaderModule,
+    device: ash::Device,
+    pub vertex: vk::ShaderModule,
+    pub fragment: vk::ShaderModule,
     pub attributes: HashMap<String, u32>,
     pub images: Vec<usize>,
+    pub may_discard: bool,
+    pub lookup: Vec<[f32; 4]>,
     uniforms: Uniforms,
 }
 
 impl Program {
-    pub fn new(device: &wgpu::Device, vertex: &str, fragment: &str, meta: ShaderMeta) -> Result<Self, ShaderError> {
+    pub fn new(device: &ash::Device, vertex: &str, fragment: &str, meta: ShaderMeta, can_use_storage: bool) -> Result<Self, ShaderError> {
         let uniforms = Uniforms::new(&meta.uniforms.uniforms);
         let mut interface = Interface::default();
         let vs = interface.compile(vertex, ShaderType::Vertex, &meta, &uniforms)?;
         let fs = interface.compile(fragment, ShaderType::Fragment, &meta, &uniforms)?;
-        let create = |label, module| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+        check_link(&vs.module, &fs.module)?;
+        let may_discard = fs.info.get_entry_point(0).may_kill;
+        let compile = |stage: Stage, shader_type| {
+            stage
+                .spirv()
+                .map_err(|error_message| ShaderError::CompilationError { shader_type, error_message })
+        };
+        let vs = compile(vs, ShaderType::Vertex)?;
+        let optimized = if can_use_storage { lookup::compile(&fs.module) } else { None };
+        let create = |shader_type, words: &[u32]| {
+            let info = vk::ShaderModuleCreateInfo::default().code(words);
+            // Both stages have passed Naga validation and material layout checks.
+            unsafe { device.create_shader_module(&info, None) }.map_err(|err| ShaderError::CompilationError {
+                shader_type,
+                error_message: format!("vkCreateShaderModule failed: {err}"),
             })
         };
+        let vertex = create(ShaderType::Vertex, &vs)?;
+        let fragment = optimized
+            .and_then(|(words, rows)| create(ShaderType::Fragment, &words).ok().map(|module| (module, rows)))
+            .map_or_else(
+                || {
+                    let words = compile(fs, ShaderType::Fragment)?;
+                    create(ShaderType::Fragment, &words).map(|module| (module, Vec::new()))
+                },
+                Ok,
+            );
+        let (fragment, lookup) = match fragment {
+            Ok(module) => module,
+            Err(err) => {
+                unsafe { device.destroy_shader_module(vertex, None) };
+                return Err(err);
+            }
+        };
         Ok(Self {
-            vertex: create("material vertex", vs),
-            fragment: create("material fragment", fs),
+            device: device.clone(),
+            vertex,
+            fragment,
             attributes: interface.attributes,
             images: interface.images,
+            may_discard,
+            lookup,
             uniforms,
         })
     }
@@ -41,6 +79,96 @@ impl Program {
     pub fn pack_into(&self, bytes: &[u8], result: &mut [u8]) {
         self.uniforms.pack_into(bytes, result);
     }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_shader_module(self.fragment, None);
+            self.device.destroy_shader_module(self.vertex, None);
+        }
+    }
+}
+
+struct Stage {
+    module: naga::Module,
+    info: naga::valid::ModuleInfo,
+}
+
+/// Presentation shaders use Vulkan GLSL and their own descriptor layout.
+pub(super) fn compile_spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
+    Stage::parse(stage, source)?.spirv()
+}
+
+impl Stage {
+    fn parse(stage: naga::ShaderStage, source: &str) -> Result<Self, String> {
+        let mut module = naga::front::glsl::Frontend::default()
+            .parse(&stage.into(), source)
+            .map_err(|e| e.emit_to_string(source))?;
+        if !matches!(module.entry_points.as_slice(), [entry] if entry.name == "main" && entry.stage == stage) {
+            return Err("Expected a single GLSL main entry point".into());
+        }
+        // The GLSL frontend emits unused overloads, including 1D textures
+        // even when only sampler2D is used. Compact only validated input,
+        // then regenerate the module info for the remapped handles.
+        let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+        validator.validate(&module).map_err(|e| e.emit_to_string(source))?;
+        naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+        let info = validator.validate(&module).map_err(|e| e.emit_to_string(source))?;
+        Ok(Self { module, info })
+    }
+
+    fn spirv(&self) -> Result<Vec<u32>, String> {
+        let options = spv::Options {
+            // Use Vulkan 1.0 core capabilities. A positive-height viewport already
+            // preserves the bottom-up coordinate system of macroquad's targets.
+            flags: spv::WriterFlags::CLAMP_FRAG_DEPTH,
+            capabilities: Some(
+                [
+                    spv::Capability::Shader,
+                    spv::Capability::Matrix,
+                    spv::Capability::ImageQuery,
+                    spv::Capability::DerivativeControl,
+                ]
+                .iter()
+                .copied()
+                .collect(),
+            ),
+            bounds_check_policies: naga::proc::BoundsCheckPolicies {
+                index: Restrict,
+                buffer: Restrict,
+                image_load: Restrict,
+                binding_array: Restrict,
+            },
+            force_loop_bounding: loops::needs_guards(&self.module, &self.info),
+            ..Default::default()
+        };
+        let pipeline = spv::PipelineOptions {
+            shader_stage: self.module.entry_points[0].stage,
+            entry_point: "main".into(),
+        };
+        spv::write_vec(&self.module, &self.info, &options, Some(&pipeline)).map_err(|err| err.to_string())
+    }
+}
+
+// Match the actual interfaces after preprocessing. An explicit layout or a
+// conditional declaration can bypass the legacy varying-name translation.
+fn check_link(vertex: &naga::Module, fragment: &naga::Module) -> Result<(), ShaderError> {
+    let outputs = match vertex.entry_points[0].function.result.as_ref().map(|r| &vertex.types[r.ty].inner) {
+        Some(naga::TypeInner::Struct { members, .. }) => members,
+        _ => return Err(ShaderError::LinkError("Missing vertex outputs".into())),
+    };
+    for arg in &fragment.entry_points[0].function.arguments {
+        if let Some(naga::Binding::Location { location, .. }) = arg.binding {
+            if !outputs
+                .iter()
+                .any(|m| m.binding == arg.binding && vertex.types[m.ty].inner == fragment.types[arg.ty].inner)
+            {
+                return Err(ShaderError::LinkError(format!("Incompatible fragment input at location {location}")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Miniquad sends a tightly packed byte stream, whereas Vulkan requires std140
@@ -100,6 +228,9 @@ impl Uniforms {
         for &(src, dst, size) in &self.copies {
             if let Some(value) = bytes.get(src..src + size) {
                 result[dst..dst + size].copy_from_slice(value);
+            } else {
+                // Dynamic uniform memory may be reused from a previous frame.
+                result[dst..dst + size].fill(0);
             }
         }
     }
@@ -113,24 +244,62 @@ struct Interface {
 }
 
 impl Interface {
-    fn compile(&mut self, source: &str, shader_type: ShaderType, meta: &ShaderMeta, uniforms: &Uniforms) -> Result<naga::Module, ShaderError> {
+    fn compile(&mut self, source: &str, shader_type: ShaderType, meta: &ShaderMeta, uniforms: &Uniforms) -> Result<Stage, ShaderError> {
         let vertex = matches!(shader_type, ShaderType::Vertex);
         let stage = if vertex {
             naga::ShaderStage::Vertex
         } else {
             naga::ShaderStage::Fragment
         };
-        let error = |error_message| ShaderError::CompilationError { shader_type, error_message };
         let source = self.translate(source, vertex, meta, uniforms)?;
-        let module = naga::front::glsl::Frontend::default()
-            .parse(&stage.into(), &source)
-            .map_err(|e| error(e.emit_to_string(&source)))?;
-        // Reject malformed chart-supplied effects as a material error before
-        // creating a pipeline (where validation errors are otherwise fatal).
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
-            .validate(&module)
-            .map_err(|e| error(e.emit_to_string(&source)))?;
-        Ok(module)
+        let stage = Stage::parse(stage, &source).map_err(|error_message| ShaderError::CompilationError { shader_type, error_message })?;
+        self.check_bindings(&stage.module, uniforms)?;
+        if vertex {
+            // The preprocessor can remove declarations seen by the translator.
+            for arg in &stage.module.entry_points[0].function.arguments {
+                if let (Some(name), Some(naga::Binding::Location { location, .. })) = (&arg.name, &arg.binding) {
+                    self.attributes.insert(name.clone(), *location);
+                }
+            }
+        }
+        Ok(stage)
+    }
+
+    // Chart GLSL can introduce its own layout declarations. Naga checks a
+    // module in isolation, so also match each resource against our actual sets.
+    fn check_bindings(&self, module: &naga::Module, uniforms: &Uniforms) -> Result<(), ShaderError> {
+        use naga::{AddressSpace, ImageClass, ImageDimension, ResourceBinding, ScalarKind, TypeInner};
+        for (_, global) in module.global_variables.iter() {
+            let ty = &module.types[global.ty].inner;
+            let valid = match (global.space, global.binding, ty) {
+                (AddressSpace::Private, None, _) => true,
+                (AddressSpace::Uniform, Some(ResourceBinding { group: 0, binding: 0 }), TypeInner::Struct { span, .. }) => {
+                    *span as usize <= uniforms.size
+                }
+                (AddressSpace::Handle, Some(ResourceBinding { group: 1, binding }), ty) if (binding as usize / 2) < self.images.len() => {
+                    if binding % 2 == 0 {
+                        matches!(
+                            ty,
+                            TypeInner::Image {
+                                dim: ImageDimension::D2,
+                                arrayed: false,
+                                class: ImageClass::Sampled {
+                                    kind: ScalarKind::Float,
+                                    multi: false
+                                },
+                            }
+                        )
+                    } else {
+                        matches!(ty, TypeInner::Sampler { comparison: false })
+                    }
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(ShaderError::LinkError(format!("Invalid material resource {:?} at {:?}", global.name, global.binding)));
+            }
+        }
+        Ok(())
     }
 
     fn translate(&mut self, source: &str, vertex: bool, meta: &ShaderMeta, uniforms: &Uniforms) -> Result<String, ShaderError> {
@@ -147,6 +316,7 @@ impl Interface {
             out.push_str("layout(location=0) out vec4 mq_color;\n#define gl_FragColor mq_color\n");
         }
         let mut offset = 0;
+        let mut next_attr = 0;
         for decl in DECL.captures_iter(&source) {
             let span = decl.get(0).unwrap();
             out.push_str(&source[offset..span.start()]);
@@ -154,9 +324,13 @@ impl Interface {
             let (ty, name) = (&decl[2], &decl[3]);
             match &decl[1] {
                 "attribute" => {
-                    let location = self.attributes.len() as u32;
-                    self.attributes.insert(name.into(), location);
-                    writeln!(out, "layout(location={location}) in {ty} {name};").unwrap();
+                    writeln!(out, "layout(location={next_attr}) in {ty} {name};").unwrap();
+                    next_attr += match ty {
+                        "mat2" => 2,
+                        "mat3" => 3,
+                        "mat4" => 4,
+                        _ => 1,
+                    };
                 }
                 "varying" if vertex => {
                     let location = self.varyings.len() as u32;
@@ -198,17 +372,41 @@ impl Interface {
         if vertex {
             // Byte4 colors are already normalized by the Vulkan vertex fetch.
             out = COLOR.replace_all(&out, "color0").into_owned();
-            // Keep all targets bottom-up until presentation, including targets sampled by later passes.
-            out.push_str("void main() { mq_main(); gl_Position.y = -gl_Position.y; gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w); }\n");
+            // Only depth needs conversion from GL's [-w, w] to Vulkan's [0, w].
+            out.push_str("void main() { mq_main(); gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w); }\n");
         } else {
             // Several effects targeting the original RGB framebuffer write only .rgb.
             out.push_str("void main() { mq_color = vec4(0, 0, 0, 1); mq_main(); }\n");
         }
-        Ok(SAMPLE
+        let out = SAMPLE
             .replace_all(&out, |c: &Captures| {
                 let suffix = c.get(1).map_or("", |m| m.as_str());
                 let name = &c[2];
                 format!("texture{suffix}(sampler2D(mq_tex_{name}, mq_sampler_{name}),")
+            })
+            .into_owned();
+
+        // FXAA and some chart shaders pass a sampler to a helper function.
+        // Keep its parameters and forwarded arguments split like the uniform.
+        static PARAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsampler2D\s+(\w+)\b").unwrap());
+        static ARG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([,(]\s*)(\w+)\b").unwrap());
+        if !PARAM.is_match(&out) {
+            return Ok(out);
+        }
+        let mut samplers: Vec<_> = self.images.iter().map(|&i| meta.images[i].as_str()).collect();
+        samplers.extend(PARAM.captures_iter(&out).map(|c| c.get(1).unwrap().as_str()));
+        let split = PARAM.replace_all(&out, |c: &Captures| {
+            let name = &c[1];
+            format!("texture2D mq_tex_{name}, sampler mq_sampler_{name}")
+        });
+        Ok(ARG
+            .replace_all(&split, |c: &Captures| {
+                let name = &c[2];
+                if samplers.contains(&name) && split[c.get(0).unwrap().end()..].trim_start().starts_with([',', ')']) {
+                    format!("{}mq_tex_{name}, mq_sampler_{name}", &c[1])
+                } else {
+                    c[0].to_owned()
+                }
             })
             .into_owned())
     }
@@ -236,6 +434,8 @@ mod tests {
         assert_eq!(packed[80..92], bytes[68..80]);
         assert_eq!(packed[96..104], bytes[80..88]);
         assert_eq!(packed[112..120], bytes[88..96]);
+        layout.pack_into(&bytes[..80], &mut packed);
+        assert_eq!(packed[96..], [0; 32]);
     }
 
     #[test]
@@ -250,17 +450,31 @@ mod tests {
         let mut interface = Interface::default();
         let vertex = "#version 100
             uniform mat4 Model; attribute vec3 position; attribute vec4 color0;
+            #if 0
+            attribute vec2 absent;
+            #endif
             varying vec2 uv; varying lowp vec4 color; varying vec3 unused;
             void main() { gl_Position = Model * vec4(position, 1); uv = position.xy; color = color0 / 255.0; unused = position; }";
         let fragment = "# version 100
             precision mediump float; varying lowp vec4 color; varying vec2 uv;
             uniform sampler2D texture;
-            void main() { gl_FragColor = texture2D(texture, uv) * color; }";
-        interface.compile(vertex, ShaderType::Vertex, &meta, &uniforms).unwrap();
-        let module = interface.compile(fragment, ShaderType::Fragment, &meta, &uniforms).unwrap();
+            vec4 sampleAt(sampler2D tex, vec2 p) { return texture2D(tex, p); }
+            void main() { gl_FragColor = sampleAt(texture, uv) * texture2D(texture, uv) * color; }";
+        let vs = interface.compile(vertex, ShaderType::Vertex, &meta, &uniforms).unwrap();
+        let fs = interface.compile(fragment, ShaderType::Fragment, &meta, &uniforms).unwrap();
+        check_link(&vs.module, &fs.module).unwrap();
+        assert!(!fs.info.get_entry_point(0).may_kill);
+        let conditional = "void mask(){ if(gl_FragCoord.x<1.) discard; } void main(){ mask(); gl_FragColor=vec4(1.); }";
+        let masked = interface.compile(conditional, ShaderType::Fragment, &meta, &uniforms).unwrap();
+        assert!(masked.info.get_entry_point(0).may_kill);
+        for stage in [&vs, &fs] {
+            let words = stage.spirv().unwrap();
+            assert_eq!(words[..2], [0x0723_0203, 0x0001_0000]);
+        }
         assert_eq!(interface.attributes["color0"], 1);
+        assert!(!interface.attributes.contains_key("absent"));
         assert_eq!(interface.images, [2]);
-        let locations: Vec<_> = module.entry_points[0]
+        let locations: Vec<_> = fs.module.entry_points[0]
             .function
             .arguments
             .iter()
@@ -274,5 +488,10 @@ mod tests {
             interface.compile("varying vec3 uv; void main() {}", ShaderType::Fragment, &meta, &uniforms),
             Err(ShaderError::LinkError(_))
         ));
+        let extra_binding = "layout(set=2, binding=0) uniform Extra { vec4 tint; }; void main() { gl_FragColor = tint; }";
+        assert!(matches!(interface.compile(extra_binding, ShaderType::Fragment, &meta, &uniforms), Err(ShaderError::LinkError(_))));
+        let wrong_input = "layout(location=0) in vec4 wrong; void main() { gl_FragColor = wrong; }";
+        let fs = interface.compile(wrong_input, ShaderType::Fragment, &meta, &uniforms).unwrap();
+        assert!(matches!(check_link(&vs.module, &fs.module), Err(ShaderError::LinkError(_))));
     }
 }

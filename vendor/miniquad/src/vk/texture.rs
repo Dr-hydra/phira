@@ -36,22 +36,24 @@ impl TextureFormat {
     }
 
     pub fn size(self, width: u32, height: u32) -> u32 {
+        let bytes = match self {
+            Self::RGB8 => 3,
+            Self::RGBA8 => 4,
+            Self::Depth | Self::LuminanceAlpha => 2,
+            Self::Alpha => 1,
+        };
         width
-            * height
-            * match self {
-                Self::RGB8 => 3,
-                Self::RGBA8 => 4,
-                Self::Depth | Self::LuminanceAlpha => 2,
-                Self::Alpha => 1,
-            }
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(bytes))
+            .expect("texture size overflow")
     }
 
-    fn storage(self) -> wgpu::TextureFormat {
+    fn storage(self) -> vk::Format {
         match self {
             // YUV video planes are uploaded directly and sampled from .r.
-            Self::Alpha => wgpu::TextureFormat::R8Unorm,
-            Self::Depth => wgpu::TextureFormat::Depth16Unorm,
-            _ => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Alpha => vk::Format::R8_UNORM,
+            Self::Depth => vk::Format::D16_UNORM,
+            _ => vk::Format::R8G8B8A8_UNORM,
         }
     }
 
@@ -80,14 +82,14 @@ impl TextureFormat {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum TextureWrap {
     Repeat = GL_REPEAT as isize,
     Mirror = GL_MIRRORED_REPEAT as isize,
     Clamp = GL_CLAMP_TO_EDGE as isize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FilterMode {
     Linear = GL_LINEAR as isize,
     Nearest = GL_NEAREST as isize,
@@ -121,101 +123,159 @@ impl Default for TextureParams {
 }
 
 impl TextureParams {
-    fn sampler(self, device: &wgpu::Device) -> wgpu::Sampler {
-        let wrap = match self.wrap {
-            TextureWrap::Repeat => wgpu::AddressMode::Repeat,
-            TextureWrap::Mirror => wgpu::AddressMode::MirrorRepeat,
-            TextureWrap::Clamp => wgpu::AddressMode::ClampToEdge,
+    fn sampler(self, device: &ash::Device, cache: &mut HashMap<(TextureWrap, FilterMode), vk::Sampler>) -> vk::Sampler {
+        // Linear filtering isn't guaranteed for D16. The only depth textures
+        // in this interface are single-sampled, non-comparison images.
+        let filter = if self.format == TextureFormat::Depth {
+            FilterMode::Nearest
+        } else {
+            self.filter
         };
-        let filter = match self.filter {
-            FilterMode::Linear => wgpu::FilterMode::Linear,
-            FilterMode::Nearest => wgpu::FilterMode::Nearest,
-        };
-        device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wrap,
-            address_mode_v: wrap,
-            mag_filter: filter,
-            min_filter: filter,
-            mipmap_filter: filter,
-            ..Default::default()
+        *cache.entry((self.wrap, filter)).or_insert_with(|| {
+            let wrap = match self.wrap {
+                TextureWrap::Repeat => vk::SamplerAddressMode::REPEAT,
+                TextureWrap::Mirror => vk::SamplerAddressMode::MIRRORED_REPEAT,
+                TextureWrap::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            };
+            let (filter, mipmap) = match filter {
+                FilterMode::Linear => (vk::Filter::LINEAR, vk::SamplerMipmapMode::LINEAR),
+                FilterMode::Nearest => (vk::Filter::NEAREST, vk::SamplerMipmapMode::NEAREST),
+            };
+            let info = vk::SamplerCreateInfo::default()
+                .address_mode_u(wrap)
+                .address_mode_v(wrap)
+                .address_mode_w(wrap)
+                .mag_filter(filter)
+                .min_filter(filter)
+                .mipmap_mode(mipmap)
+                .max_lod(vk::LOD_CLAMP_NONE);
+            // Samplers belong to the device, including while old descriptors are in flight.
+            unsafe { device.create_sampler(&info, None).expect("create texture sampler") }
         })
     }
 
-    fn image(self, device: &wgpu::Device, mip_level_count: u32) -> wgpu::Texture {
-        use wgpu::TextureUsages as Usage;
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("miniquad texture"),
-            size: wgpu::Extent3d {
-                width: self.width.max(1),
-                height: self.height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.format.storage(),
-            usage: Usage::TEXTURE_BINDING | Usage::COPY_SRC | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
+    fn image(self, gpu: &Gpu, levels: u32) -> Rc<Image> {
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let aspect = match self.format {
+            TextureFormat::Depth => {
+                usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+                vk::ImageAspectFlags::DEPTH
+            }
+            // Single-channel video planes never need color attachment support.
+            TextureFormat::Alpha => vk::ImageAspectFlags::COLOR,
+            _ => {
+                if levels == 1 {
+                    usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+                }
+                vk::ImageAspectFlags::COLOR
+            }
+        };
+        gpu.new_image(self.width.max(1), self.height.max(1), self.format.storage(), levels, vk::SampleCountFlags::TYPE_1, usage, aspect)
     }
 }
 
 pub(super) struct GpuTexture {
-    pub sampled: std::cell::Cell<u64>,
-    pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    pub sampler: wgpu::Sampler,
+    pub image: Rc<Image>,
+    pub sampler: vk::Sampler,
     params: TextureParams,
 }
 
+fn layers(image: &Image, level: u32) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default()
+        .aspect_mask(image.aspect)
+        .mip_level(level)
+        .layer_count(1)
+}
+
+fn mip_range(image: &Image, base: u32, count: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(image.aspect)
+        .base_mip_level(base)
+        .level_count(count)
+        .layer_count(1)
+}
+
+fn extent(width: u32, height: u32) -> vk::Extent3D {
+    vk::Extent3D { width, height, depth: 1 }
+}
+
 impl GpuTexture {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, params: TextureParams, bytes: Option<&[u8]>) -> Self {
-        let texture = params.image(device, 1);
-        let result = Self {
-            sampled: std::cell::Cell::new(0),
-            view: texture.create_view(&Default::default()),
-            texture,
-            sampler: params.sampler(device),
-            params,
-        };
-        if let Some(bytes) = bytes {
-            result.upload(queue, 0, 0, params.width, params.height, bytes);
-        }
-        result
+    pub(super) fn new(gpu: &mut Gpu, params: TextureParams, bytes: Option<&[u8]>) -> Self {
+        Self::with_levels(gpu, params, bytes, 1)
     }
 
-    fn upload(&self, queue: &wgpu::Queue, x: u32, y: u32, width: u32, height: u32, bytes: &[u8]) {
-        assert_eq!(self.params.format.size(width, height) as usize, bytes.len());
-        if width == 0 || height == 0 {
-            return;
+    fn with_levels(gpu: &mut Gpu, params: TextureParams, bytes: Option<&[u8]>, levels: u32) -> Self {
+        let image = params.image(gpu, levels);
+        let sampler = params.sampler(&gpu.device, &mut gpu.samplers);
+        let texture = Self { image, sampler, params };
+        if let Some(bytes) = bytes.filter(|_| params.width != 0 && params.height != 0) {
+            upload(gpu, &texture.image, params.format, (0, 0, params.width, params.height), bytes);
+        } else {
+            // Some callers fill only a subregion of a new image (glyph atlases,
+            // paint lines). Undefined Vulkan memory must never become visible.
+            let image = &texture.image;
+            let dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            gpu.transition(image, dst);
+            let cmd = gpu.cmd();
+            let ranges = [mip_range(image, 0, levels)];
+            unsafe {
+                if params.format == TextureFormat::Depth {
+                    let clear = vk::ClearDepthStencilValue { depth: 1., stencil: 0 };
+                    gpu.device.cmd_clear_depth_stencil_image(cmd, image.handle, dst, &clear, &ranges);
+                } else {
+                    let alpha = if params.format == TextureFormat::RGB8 { 1. } else { 0. };
+                    let clear = vk::ClearColorValue {
+                        float32: [0., 0., 0., alpha],
+                    };
+                    gpu.device.cmd_clear_color_image(cmd, image.handle, dst, &clear, &ranges);
+                }
+            }
         }
-        let data = self.params.format.upload_bytes(bytes);
-        // Queue::write_texture accepts tightly packed rows, including narrow glyphs
-        // and odd-width video planes. Only encoder buffer copies require padding.
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                ..self.texture.as_image_copy()
-            },
-            &data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some((data.len() / height as usize) as u32),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        texture
+    }
+}
+
+fn upload(gpu: &mut Gpu, image: &Image, format: TextureFormat, (x, y, width, height): (u32, u32, u32, u32), bytes: &[u8]) {
+    // Texture handles are copyable and can outlive a resize. Validate against
+    // the actual allocation before recording a device copy, also in release.
+    assert!(x <= image.width && width <= image.width - x && y <= image.height && height <= image.height - y);
+    assert!(image.format == format.storage());
+    assert_eq!(bytes.len(), format.size(width, height) as usize);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let data = format.upload_bytes(bytes);
+    let (buffer, offset) = gpu.stage(&data);
+    let region = vk::BufferImageCopy::default()
+        .buffer_offset(offset)
+        .image_subresource(layers(image, 0))
+        .image_offset(vk::Offset3D {
+            x: x as i32,
+            y: y as i32,
+            z: 0,
+        })
+        .image_extent(extent(width, height));
+    // The copy is ordered after previous sampling in the same command stream.
+    // A zero row length keeps odd-width R8 planes and glyphs tightly packed.
+    gpu.transition(image, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    let cmd = gpu.cmd();
+    unsafe {
+        gpu.device
+            .cmd_copy_buffer_to_image(cmd, buffer, image.handle, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+    }
+    if image.levels > 1 {
+        downsample(gpu, image);
+    } else if width == image.width && height == image.height {
+        // Prepare complete uploads before drawing starts. For successive glyph
+        // updates, stay in TRANSFER_DST until the first sampling draw.
+        gpu.transition(image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
 }
 
 impl Gpu {
     pub(super) fn remove_texture(&mut self, id: u32) {
-        if self.textures.remove(&id).is_some() {
-            self.stream.invalidate_texture(id);
+        if let Some(texture) = self.textures.remove(&id) {
+            self.retire(texture.image);
         }
     }
 }
@@ -263,7 +323,7 @@ impl Texture {
     pub fn new(_ctx: &mut Context, _access: TextureAccess, bytes: Option<&[u8]>, params: TextureParams) -> Texture {
         with_gpu(|gpu| {
             let texture = gpu.alloc_id();
-            let image = GpuTexture::new(&gpu.device, &gpu.queue, params, bytes);
+            let image = GpuTexture::new(gpu, params, bytes);
             gpu.textures.insert(texture, image);
             Self {
                 texture,
@@ -304,12 +364,11 @@ impl Texture {
 
     fn change_sampler(&self, change: impl FnOnce(&mut TextureParams)) {
         with_gpu(|gpu| {
-            if let Some(image) = gpu.textures.get_mut(&self.texture) {
-                let previous = (image.params.wrap, image.params.filter);
-                change(&mut image.params);
-                if previous != (image.params.wrap, image.params.filter) {
-                    gpu.stream.invalidate_texture(self.texture);
-                    image.sampler = image.params.sampler(&gpu.device);
+            if let Some(texture) = gpu.textures.get_mut(&self.texture) {
+                let previous = (texture.params.wrap, texture.params.filter);
+                change(&mut texture.params);
+                if previous != (texture.params.wrap, texture.params.filter) {
+                    texture.sampler = texture.params.sampler(&gpu.device, &mut gpu.samplers);
                 }
             }
         });
@@ -317,18 +376,16 @@ impl Texture {
 
     pub fn resize(&mut self, _ctx: &mut Context, width: u32, height: u32, bytes: Option<&[u8]>) {
         with_gpu(|gpu| {
-            gpu.flush();
             let old = &gpu.textures[&self.texture];
-            let mipmapped = old.texture.mip_level_count() > 1;
+            // A mipmapped resize can upload directly into the new chain,
+            // avoiding a whole temporary base image and a second copy.
+            let levels = if old.image.levels > 1 { width.max(height).max(1).ilog2() + 1 } else { 1 };
             let params = TextureParams { width, height, ..old.params };
-            let replacement = GpuTexture::new(&gpu.device, &gpu.queue, params, bytes);
-            gpu.stream.invalidate_texture(self.texture);
-            gpu.textures.insert(self.texture, replacement);
+            let replacement = GpuTexture::with_levels(gpu, params, bytes, levels);
+            let old = gpu.textures.insert(self.texture, replacement).unwrap();
+            gpu.retire(old.image);
             self.width = width;
             self.height = height;
-            if mipmapped {
-                self.build_mipmaps(gpu);
-            }
         });
     }
 
@@ -341,202 +398,185 @@ impl Texture {
         let (x, y, w, h) = (x_offset as u32, y_offset as u32, width as u32, height as u32);
         assert!(x + w <= self.width && y + h <= self.height);
         with_gpu(|gpu| {
-            // Queue writes precede a submission. Flush only when already recorded work
-            // uses the old contents. YUV planes and new glyphs typically need no barrier.
-            if gpu.textures[&self.texture].sampled.get() == gpu.texture_epoch {
-                gpu.flush();
-            }
-            let image = &gpu.textures[&self.texture];
-            image.upload(&gpu.queue, x, y, w, h, bytes);
-            if image.texture.mip_level_count() > 1 {
-                self.build_mipmaps(gpu);
-            }
+            let image = gpu.textures[&self.texture].image.clone();
+            upload(gpu, &image, self.format, (x, y, w, h), bytes);
         });
     }
 
     pub fn generate_mipmaps(&self) {
-        if self.texture == 0 || self.format == TextureFormat::Depth {
-            return;
+        if self.texture != 0 && self.format != TextureFormat::Depth {
+            with_gpu(|gpu| self.build_mipmaps(gpu));
         }
-        with_gpu(|gpu| {
-            gpu.flush();
-            self.build_mipmaps(gpu);
-        });
     }
 
     fn build_mipmaps(&self, gpu: &mut Gpu) {
-        let device = &gpu.device;
-        let image = gpu.textures.get_mut(&self.texture).unwrap();
-        let size = image.texture.size();
-        let levels = size.max_mips(wgpu::TextureDimension::D2);
-        if levels <= 1 {
+        let texture = &gpu.textures[&self.texture];
+        let src = texture.image.clone();
+        let levels = src.width.max(src.height).ilog2() + 1;
+        if levels == 1 || texture.params.format == TextureFormat::Depth {
             return;
         }
-        let mut encoder = device.create_command_encoder(&Default::default());
-        // Allocate the chain lazily. Most textures (including render targets and
-        // video planes) should only ever allocate level zero.
-        if image.texture.mip_level_count() != levels {
-            let replacement = image.params.image(device, levels);
-            encoder.copy_texture_to_texture(image.texture.as_image_copy(), replacement.as_image_copy(), size);
-            gpu.stream.invalidate_texture(self.texture);
-            image.view = replacement.create_view(&Default::default());
-            image.texture = replacement;
+        let dst_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        if src.levels == levels {
+            gpu.transition(&src, dst_layout);
+            downsample(gpu, &src);
+            return;
         }
 
-        let format = image.texture.format();
-        let single_channel_pipeline;
-        let pipeline: &wgpu::RenderPipeline = if format == wgpu::TextureFormat::Rgba8Unorm {
-            gpu.mipmap_pipeline.get_or_insert_with(|| mipmap_pipeline(device, format))
-        } else {
-            single_channel_pipeline = mipmap_pipeline(device, format);
-            &single_channel_pipeline
-        };
-        let layout = pipeline.get_bind_group_layout(0);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            min_filter: wgpu::FilterMode::Linear,
-            mag_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let view = |level| {
-            image.texture.create_view(&wgpu::TextureViewDescriptor {
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            })
-        };
-        let mut src = view(0);
-        for level in 1..levels {
-            let dst = view(level);
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mipmap source"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("mipmap downsample"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
-            drop(pass);
-            src = dst;
+        // Allocate a chain lazily. If the device cannot filter blits in this
+        // format, the original single-level texture is still usable.
+        let props = unsafe { gpu.instance.get_physical_device_format_properties(gpu.physical, src.format) };
+        let required = vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        if !props.optimal_tiling_features.contains(required) {
+            return;
         }
-        gpu.queue.submit([encoder.finish()]);
+        let chain = texture.params.image(gpu, levels);
+        let src_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        gpu.transition(&src, src_layout);
+        gpu.transition(&chain, dst_layout);
+        let region = vk::ImageCopy::default()
+            .src_subresource(layers(&src, 0))
+            .dst_subresource(layers(&chain, 0))
+            .extent(extent(src.width, src.height));
+        let cmd = gpu.cmd();
+        unsafe {
+            gpu.device
+                .cmd_copy_image(cmd, src.handle, src_layout, chain.handle, dst_layout, &[region]);
+        }
+        downsample(gpu, &chain);
+        gpu.textures.get_mut(&self.texture).unwrap().image = chain;
+        gpu.retire(src);
     }
 
     pub fn read_pixels(&self, bytes: &mut [u8]) {
         if self.width == 0 || self.height == 0 {
             return;
         }
-        let row_bytes = self.format.size(self.width, 1) as usize;
-        let dst = &mut bytes[..row_bytes * self.height as usize];
+        let dst = &mut bytes[..self.format.size(self.width, self.height) as usize];
         with_gpu(|gpu| {
-            gpu.flush();
-            let texture = &gpu.textures[&self.texture].texture;
-            let pitch = (self.width * texture.format().block_copy_size(None).unwrap()).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("texture readback"),
-                size: u64::from(pitch) * u64::from(self.height),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_buffer(
-                texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(pitch),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            gpu.queue.submit([encoder.finish()]);
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            let slice = buffer.slice(..);
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
-            });
-            gpu.device.poll(wgpu::PollType::Wait).expect("poll texture readback");
-            receiver.recv().unwrap().expect("map texture readback");
-            let data = slice.get_mapped_range();
-            for (src, row) in data.chunks_exact(pitch as usize).zip(dst.chunks_exact_mut(row_bytes)) {
-                self.format.read_row(src, row);
-            }
-            drop(data);
-            buffer.unmap();
+            let image = gpu.textures[&self.texture].image.clone();
+            assert_eq!((self.width, self.height), (image.width, image.height));
+            read_level(gpu, &image, self.format, 0, dst);
         });
     }
 }
 
-fn mipmap_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("mipmap shader"),
-        source: wgpu::ShaderSource::Wgsl(
-            r#"
-            struct Vertex {
-                @builtin(position) position: vec4f,
-                @location(0) uv: vec2f,
-            }
-            @vertex fn vs(@builtin(vertex_index) index: u32) -> Vertex {
-                let uv = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-                return Vertex(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);
-            }
-            @group(0) @binding(0) var src: texture_2d<f32>;
-            @group(0) @binding(1) var tex_sampler: sampler;
-            @fragment fn fs(v: Vertex) -> @location(0) vec4f {
-                return textureSampleLevel(src, tex_sampler, v.uv, 0.0);
-            }
-        "#
-            .into(),
-        ),
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("mipmap pipeline"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(format.into())],
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview: None,
-        cache: None,
-    })
+// Generate the mip chain on the graphics queue without submitting or waiting.
+// The image enters entirely in TRANSFER_DST. Each blit promotes just its
+// source to TRANSFER_SRC, then one final barrier reunites the whole image.
+fn downsample(gpu: &mut Gpu, image: &Image) {
+    use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+
+    debug_assert!(image.levels > 1 && image.layout.get() == Layout::TRANSFER_DST_OPTIMAL);
+    let cmd = gpu.cmd();
+    let base = vk::ImageMemoryBarrier::default()
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image.handle);
+    let end = |level: u32| vk::Offset3D {
+        x: (image.width >> level).max(1) as i32,
+        y: (image.height >> level).max(1) as i32,
+        z: 1,
+    };
+    for level in 1..image.levels {
+        let barrier = base
+            .old_layout(Layout::TRANSFER_DST_OPTIMAL)
+            .new_layout(Layout::TRANSFER_SRC_OPTIMAL)
+            .src_access_mask(Access::TRANSFER_WRITE)
+            .dst_access_mask(Access::TRANSFER_READ)
+            .subresource_range(mip_range(image, level - 1, 1));
+        let region = vk::ImageBlit::default()
+            .src_subresource(layers(image, level - 1))
+            .src_offsets([vk::Offset3D::default(), end(level - 1)])
+            .dst_subresource(layers(image, level))
+            .dst_offsets([vk::Offset3D::default(), end(level)]);
+        unsafe {
+            gpu.device
+                .cmd_pipeline_barrier(cmd, Stage::TRANSFER, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[barrier]);
+            gpu.device.cmd_blit_image(
+                cmd,
+                image.handle,
+                Layout::TRANSFER_SRC_OPTIMAL,
+                image.handle,
+                Layout::TRANSFER_DST_OPTIMAL,
+                &[region],
+                vk::Filter::LINEAR,
+            );
+        }
+    }
+    let last = image.levels - 1;
+    let sample = base
+        .new_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
+        .src_access_mask(Access::TRANSFER_READ | Access::TRANSFER_WRITE)
+        .dst_access_mask(Access::SHADER_READ);
+    let barriers = [
+        sample
+            .old_layout(Layout::TRANSFER_SRC_OPTIMAL)
+            .subresource_range(mip_range(image, 0, last)),
+        sample
+            .old_layout(Layout::TRANSFER_DST_OPTIMAL)
+            .subresource_range(mip_range(image, last, 1)),
+    ];
+    unsafe {
+        gpu.device.cmd_pipeline_barrier(
+            cmd,
+            Stage::TRANSFER,
+            Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barriers,
+        );
+    }
+    image.layout.set(Layout::SHADER_READ_ONLY_OPTIMAL);
+}
+
+fn read_level(gpu: &mut Gpu, image: &Image, format: TextureFormat, level: u32, dst: &mut [u8]) {
+    assert!(level < image.levels && image.format == format.storage());
+    let width = (image.width >> level).max(1);
+    let height = (image.height >> level).max(1);
+    assert_eq!(dst.len(), format.size(width, height) as usize);
+    let converted = matches!(format, TextureFormat::RGB8 | TextureFormat::LuminanceAlpha);
+    let size = if converted {
+        TextureFormat::RGBA8.size(width, height) as usize
+    } else {
+        dst.len()
+    };
+    let buffer = gpu.readback_buffer(size);
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(layers(image, level))
+        .image_extent(extent(width, height));
+    gpu.end_pass();
+    gpu.transition(image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+    let cmd = gpu.cmd();
+    let barrier = vk::BufferMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::HOST_READ)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(buffer.handle)
+        .size(vk::WHOLE_SIZE);
+    unsafe {
+        gpu.device
+            .cmd_copy_image_to_buffer(cmd, image.handle, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer.handle, &[region]);
+        gpu.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[barrier],
+            &[],
+        );
+    }
+    gpu.finish();
+    if converted {
+        let mut packed = vec![0; size];
+        buffer.read(&mut packed);
+        format.read_row(&packed, dst);
+    } else {
+        buffer.read(dst);
+    }
 }
 
 #[cfg(test)]
@@ -555,11 +595,64 @@ mod tests {
                 LuminanceAlpha => assert_eq!(&*upload, &[1, 1, 1, 4, 9, 9, 9, 16, 25, 25, 25, 36]),
                 _ => assert!(matches!(upload, Cow::Borrowed(_))),
             }
-            let mut padded = [0xcc; wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize];
+            let mut padded = [0xcc; 16];
             padded[..upload.len()].copy_from_slice(&upload);
             let mut readback = vec![0; pixels.len()];
             format.read_row(&padded, &mut readback);
             assert_eq!(readback, pixels, "{:?}", format);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn odd_width_uploads_and_mip_updates_round_trip() {
+        use TextureFormat::*;
+        let mut ctx = GraphicsContext::init(Gpu::new(GraphicsContext::instance(), None, false));
+        for format in [RGB8, RGBA8, LuminanceAlpha, Alpha, Depth] {
+            let params = TextureParams {
+                width: 3,
+                height: 5,
+                format,
+                ..Default::default()
+            };
+            let texture = Texture::new_render_texture(&mut ctx, params);
+            let mut pixels = vec![0x7f; format.size(3, 5) as usize];
+            texture.read_pixels(&mut pixels);
+            assert!(pixels.iter().all(|&v| v == if format == Depth { 255 } else { 0 }));
+            let data: Vec<u8> = (0..pixels.len() as u8).collect();
+            texture.update(&mut ctx, &data);
+            texture.read_pixels(&mut pixels);
+            assert_eq!(pixels, data, "{:?}", format);
+            texture.delete();
+        }
+
+        // Each 3x5 -> 1x2 -> 1x1 linear blit samples the center column.
+        // Regenerating the mip chain must pick up a partial upload.
+        let params = TextureParams {
+            width: 3,
+            height: 5,
+            format: Alpha,
+            ..Default::default()
+        };
+        let mut texture = Texture::from_data_and_format(&mut ctx, &[40; 15], params);
+        texture.generate_mipmaps();
+        let check_mip = |texture: Texture, level, value| {
+            with_gpu(|gpu| {
+                let image = gpu.textures[&texture.texture].image.clone();
+                let mut result = [0];
+                assert_eq!(image.levels, level + 1);
+                read_level(gpu, &image, Alpha, level, &mut result);
+                assert_eq!(result[0], value);
+            });
+        };
+        check_mip(texture, 2, 40);
+        texture.update_texture_part(&mut ctx, 1, 0, 1, 5, &[90; 5]);
+        check_mip(texture, 2, 90);
+        let mut base = [0; 15];
+        texture.read_pixels(&mut base);
+        assert_eq!(base, [40, 90, 40].repeat(5).as_slice());
+        texture.resize(&mut ctx, 2, 1, Some(&[20, 60]));
+        check_mip(texture, 1, 40);
+        texture.delete();
     }
 }

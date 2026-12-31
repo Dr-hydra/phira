@@ -1237,6 +1237,16 @@ impl Scene for GameScene {
             // render the texture onto screen
             if let Some(target) = &self.res.chart_target {
                 self.gl.flush();
+                // The chart texture is already opaque, screen-sized and in
+                // presentation order. Only subviews need a separate composite.
+                #[cfg(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
+                if self.res.camera.render_target.is_none()
+                    && ui.scissor.is_none()
+                    && ui.viewport == (0, 0, screen_width() as i32, screen_height() as i32)
+                    && target.output().render_pass.queue_fullscreen()
+                {
+                    return Ok(());
+                }
                 push_camera_state();
                 self.gl.quad_gl.viewport(None);
                 set_camera(&Camera2D {
