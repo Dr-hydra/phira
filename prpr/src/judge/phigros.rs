@@ -11,17 +11,17 @@ mod tests;
 const UNIT: f32 = 2. * 9. / 160.;
 const PRESS_RADIUS: f32 = 1.9;
 const SWIPE_RADIUS: f32 = 2.1;
-const CHORD: f64 = 0.010;
-const DRAG: f64 = 0.100;
-const CATCH_LEAD: f64 = 0.005;
+const CHORD: f32 = 0.010;
+const DRAG: f32 = 0.100;
+const CATCH_LEAD: f32 = 0.005;
 const HOLD_TAIL: f64 = 0.220;
 const RELEASE_FRAMES: u8 = 3;
 
 #[derive(Clone, Copy)]
 struct Windows {
-    perfect: f64,
-    good: f64,
-    bad: f64,
+    perfect: f32,
+    good: f32,
+    bad: f32,
 }
 
 impl Windows {
@@ -32,6 +32,7 @@ impl Windows {
     };
 
     fn challenge(half_frame: f64) -> Self {
+        let half_frame = half_frame as f32;
         Self {
             perfect: 0.040 + half_frame,
             good: 0.090 + half_frame,
@@ -39,17 +40,17 @@ impl Windows {
         }
     }
 
-    fn flick(self) -> f64 {
+    fn flick(self) -> f32 {
         self.perfect * 1.75
     }
 
     // Positive lead means an early input. Only the early side has a Bad band.
-    fn accepts_press(self, lead: f64, dx: f32) -> bool {
-        let edge = f64::from((dx - 0.9).max(0.)) * self.perfect * 0.5;
+    fn accepts_press(self, lead: f32, dx: f32) -> bool {
+        let edge = (dx - 0.9).max(0.) * self.perfect * 0.5;
         dx < PRESS_RADIUS && lead > -self.good && lead < self.bad && lead <= self.bad - edge
     }
 
-    fn press(self, lead: f64, hold: bool) -> Option<Judgement> {
+    fn press(self, lead: f32, hold: bool) -> Option<Judgement> {
         if lead.abs() < self.perfect {
             Some(Judgement::Perfect)
         } else if lead.abs() < self.good {
@@ -110,8 +111,17 @@ struct Frame {
 }
 
 impl Frame {
-    fn lead(self, note: &Note) -> f64 {
-        (note.time - self.time) / self.speed
+    // Phigros compares single-precision song and note clocks. Rounding only
+    // after subtraction changes which side of the 10 ms tie a drag falls on.
+    fn lead(self, note: &Note) -> f32 {
+        (note.time as f32 - self.time as f32) / self.speed as f32
+    }
+
+    fn in_press_window(self, note: &Note) -> bool {
+        let now = self.time as f32;
+        let at = note.time as f32;
+        let speed = self.speed as f32;
+        at > now - self.windows.good * speed && at < now + self.windows.bad * speed
     }
 }
 
@@ -236,21 +246,24 @@ impl Id {
 
 struct Active {
     id: Id,
-    claimed_drag: bool,
+    // A press claims a drag once, independently of catching it by contact.
+    // An early hold also consumes one press until the end of the input pass.
+    press_claimed: bool,
     missing: u8,
 }
 
 #[derive(Clone, Copy)]
 struct Candidate {
     index: usize,
-    lead: f64,
+    lead: f32,
     distance: f32,
     press_note: bool,
 }
 
 impl Candidate {
-    // Scan by chart time. A drag or flick can shield a later tap from an
-    // accidental early Bad. Within a chord, prefer the closer real target.
+    // A drag shields later heads even inside their Good or Perfect window.
+    // A nearby head takes priority only within the timing tie below. A late
+    // drag can yield to a closer upcoming head, so the comparison is signed.
     fn beats(self, other: Self, swipe: bool) -> bool {
         if self.lead >= other.lead.abs() + CHORD {
             return false;
@@ -388,7 +401,7 @@ impl Engine {
             if matches!(note.judge, JudgeStatus::NotJudged) {
                 self.active.push(Active {
                     id,
-                    claimed_drag: false,
+                    press_claimed: false,
                     missing: 0,
                 });
             }
@@ -434,6 +447,7 @@ impl Engine {
             // An early hold press can arm the head, but the hold only starts
             // once the song reaches its Good window. It never earns a Bad.
             if matches!(note.kind, NoteKind::Hold { .. }) && matches!(note.judge, JudgeStatus::PreJudge) {
+                active.press_claimed = false;
                 if let Some(grade) = frame.windows.press(lead, true) {
                     output.start_hold(id, note, frame.time, grade);
                 } else {
@@ -445,11 +459,12 @@ impl Engine {
             }
             let covered = |radius| {
                 self.input.keys_held > 0
-                    || self
-                        .input
-                        .fingers
-                        .iter()
-                        .any(|finger| Self::distance(self.inverse[id.line].as_ref(), note, finger.point).is_some_and(|(dx, _)| dx < radius))
+                    || self.input.fingers.iter().any(|finger| {
+                        // The press and the contact pass must see the same
+                        // position even when Android batches a move with down.
+                        let point = finger.press.unwrap_or(finger.point);
+                        Self::distance(self.inverse[id.line].as_ref(), note, point).is_some_and(|(dx, _)| dx < radius)
+                    })
             };
             match note.judge {
                 JudgeStatus::Hold(perfect, _, hit, scored, _) => {
@@ -487,7 +502,7 @@ impl Engine {
                     };
                     if matches!(note.judge, JudgeStatus::NotJudged) && lead.abs() <= limit {
                         let caught = match note.kind {
-                            NoteKind::Drag => covered(SWIPE_RADIUS),
+                            NoteKind::Drag => self.input.keys_pressed > 0 || covered(SWIPE_RADIUS),
                             NoteKind::Flick => self.input.keys_held > 0 && lead.abs() < limit,
                             _ => false,
                         };
@@ -542,9 +557,12 @@ impl Engine {
             if matches!(note.judge, JudgeStatus::Judged | JudgeStatus::Hold(..)) {
                 continue;
             }
+            if !swipe && (active.press_claimed || !frame.in_press_window(note)) {
+                continue;
+            }
             let distance = match action {
                 Action::Key => {
-                    if !press_note || !windows.accepts_press(lead, 0.) {
+                    if matches!(note.kind, NoteKind::Flick) || !windows.accepts_press(lead, 0.) {
                         continue;
                     }
                     0.
@@ -560,7 +578,7 @@ impl Engine {
                         if lead.abs() >= windows.flick() || dx >= SWIPE_RADIUS {
                             continue;
                         }
-                    } else if active.claimed_drag || !windows.accepts_press(lead, dx) {
+                    } else if !windows.accepts_press(lead, dx) {
                         continue;
                     }
                     dx + dy / 2.2
@@ -588,13 +606,14 @@ impl Engine {
             NoteKind::Click => false,
             NoteKind::Hold { .. } => true,
             NoteKind::Drag => {
-                active.claimed_drag = true;
+                active.press_claimed = true;
                 return;
             }
             NoteKind::Flick => return,
         };
         let Some(grade) = frame.windows.press(candidate.lead, hold) else {
             if hold {
+                active.press_claimed = true;
                 note.judge = JudgeStatus::PreJudge;
             }
             return;

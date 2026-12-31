@@ -68,10 +68,10 @@ fn challenge_compensates_half_of_last_ten_frames_only() {
         assert_eq!(w.press(0.047, false), Some(Perfect));
         assert_eq!(w.press(0.097, false), Some(Good));
         assert_eq!(w.press(0.147, false), Some(Bad));
-        assert!((w.flick() - (0.040 + 1. / 120.) * 1.75).abs() < 1e-10);
+        assert_eq!(w.flick(), (0.040 + 1. / 120.) * 1.75);
     }
     let mixed = engine.frame(0., 1., 1. / 120.).windows;
-    assert!((mixed.perfect - 0.040 - 9.5 / 1200.).abs() < 1e-10);
+    assert_eq!(mixed.perfect, 0.040 + 9.5 / 1200.);
     for _ in 0..9 {
         engine.frame(0., 1., 1. / 120.);
     }
@@ -79,7 +79,7 @@ fn challenge_compensates_half_of_last_ten_frames_only() {
     engine.input.fingers.push(tap(1, 0.));
     assert_eq!(grades(engine.step(&mut chart, frame, |_, _| Matrix::identity())), [Good]);
     engine.reset();
-    assert!((engine.frame(0., 1., 1. / 30.).windows.perfect - 0.040 - 1. / 60.).abs() < 1e-10);
+    assert_eq!(engine.frame(0., 1., 1. / 30.).windows.perfect, 0.040 + 1. / 60.);
 }
 
 #[test]
@@ -107,13 +107,115 @@ fn chords_use_time_then_distance_with_one_press_per_head() {
 }
 
 #[test]
-fn drag_shields_a_later_bad_and_catches_without_a_new_tap() {
+fn drag_caught_by_contact_still_shields_one_press_from_a_later_head() {
     for mode in [JudgeMode::Phigros, JudgeMode::PhigrosChallenge] {
-        let mut chart = chart(&[(2, 1., 0.), (1, 1.119, 0.)]);
+        // The following tap can be inside Perfect, Good, or early Bad.
+        for next in [1.025, 1.065, 1.119, 1.1875] {
+            let mut chart = chart(&[(2, 1., 0.), (1, next, 0.)]);
+            let mut engine = Engine::new(&chart, mode);
+            engine.input.fingers.push(Finger::new(0, Point::origin(), false));
+            assert!(run(&mut engine, &mut chart, 0.915).results.is_empty());
+            assert!(matches!(chart.lines[0].notes[0].judge, JudgeStatus::PreJudge));
+            engine.input.fingers = vec![tap(1, 0.)];
+            assert!(run(&mut engine, &mut chart, 0.980).results.is_empty());
+            engine.input.fingers.clear();
+            assert_eq!(grades(run(&mut engine, &mut chart, 0.996)), [Perfect]);
+            engine.input.fingers.push(tap(2, 0.));
+            assert_eq!(run(&mut engine, &mut chart, next).results, [(Perfect, 0, 1, Some(next))]);
+        }
+    }
+}
+
+#[test]
+fn drag_protection_does_not_block_a_second_press_or_a_chord() {
+    for (mode, second) in [(JudgeMode::Phigros, Good), (JudgeMode::PhigrosChallenge, Bad)] {
+        let mut chart = chart(&[(2, 1., 0.), (1, 1.119, 0.), (2, 2., 0.), (1, 2., 0.)]);
         let mut engine = Engine::new(&chart, mode);
-        engine.input.fingers.push(tap(0, 0.));
-        assert!(run(&mut engine, &mut chart, 0.980).results.is_empty());
+        engine.input.fingers = vec![tap(1, 0.), tap(2, 0.)];
+        assert_eq!(run(&mut engine, &mut chart, 0.98).results, [(second, 0, 1, Some(0.98))]);
         engine.input.fingers.clear();
+        assert_eq!(grades(run(&mut engine, &mut chart, 1.)), [Perfect]);
+        engine.input.fingers.push(tap(3, 0.));
+        assert_eq!(grades(run(&mut engine, &mut chart, 2.)), [Perfect, Perfect]);
+    }
+}
+
+#[test]
+fn drag_selection_uses_the_song_clock_for_ties_and_late_presses() {
+    for mode in [JudgeMode::Phigros, JudgeMode::PhigrosChallenge] {
+        // 4.2.0 uses the two rounded clock readings at the 10 ms boundary.
+        for (drag, blue, now, hit_blue) in [
+            (1., 1.01, 0.98, true),
+            (1., 1.010_001, 0.98, false),
+            (17.88, 17.89, 17.86, false),
+            (1., 1.12, 1.055, false),
+            (1., 1.12, 1.055_01, true),
+        ] {
+            let mut chart = chart(&[(2, drag, 0.), (1, blue, 0.)]);
+            let mut engine = Engine::new(&chart, mode);
+            engine.input.fingers.push(tap(0, 0.));
+            let hit = run(&mut engine, &mut chart, now);
+            assert_eq!(hit.results.iter().any(|note| note.2 == 1), hit_blue, "{drag} {blue} {now}");
+        }
+    }
+}
+
+#[test]
+fn dense_drags_protect_separate_presses_until_their_own_scoring_frame() {
+    for mode in [JudgeMode::Phigros, JudgeMode::PhigrosChallenge] {
+        let mut chart = chart(&[(2, 17.88, 0.), (2, 17.915, 0.), (1, 17.95, 0.)]);
+        let mut engine = Engine::new(&chart, mode);
+        engine.input.fingers = vec![tap(0, 0.), tap(1, 0.)];
+        assert_eq!(run(&mut engine, &mut chart, 17.91).results, [(Perfect, 0, 0, None)]);
+        engine.input.fingers.clear();
+        assert_eq!(run(&mut engine, &mut chart, 17.915).results, [(Perfect, 0, 1, None)]);
+        engine.input.fingers.push(tap(2, 0.));
+        assert_eq!(run(&mut engine, &mut chart, 17.95).results, [(Perfect, 0, 2, Some(17.95))]);
+    }
+}
+
+#[test]
+fn armed_hold_leaves_the_next_finger_free_to_claim_a_drag() {
+    for (mode, early, grade) in [(JudgeMode::Phigros, 0.80, Good), (JudgeMode::PhigrosChallenge, 0.88, Bad)] {
+        let mut chart = chart(&[(3, 1., 0.), (2, 1.015, 1.), (1, 1.082, 1.)]);
+        let mut engine = Engine::new(&chart, mode);
+        engine.input.fingers = vec![tap(1, 0.), tap(2, 1.)];
+        let armed = run(&mut engine, &mut chart, early);
+        assert!(armed.heads.is_empty() && armed.results.is_empty());
+        engine.input.fingers = vec![tap(3, 2.2)];
+        let hit = run(&mut engine, &mut chart, 0.96);
+        assert_eq!(hit.heads.len(), 1);
+        assert_eq!(grades(hit), [grade]);
+        engine.input.fingers.clear();
+        assert_eq!(grades(run(&mut engine, &mut chart, 1.015)), [Perfect]);
+    }
+}
+
+#[test]
+fn drag_receives_the_same_down_sample_that_protected_the_tap() {
+    for keyboard in [false, true] {
+        let mut chart = chart(&[(2, 1., 0.), (1, 1.119, 0.)]);
+        let mut engine = Engine::new(&chart, JudgeMode::Phigros);
+        if keyboard {
+            engine.input.keys_pressed = 1;
+        } else {
+            let down = Touch {
+                id: 1,
+                position: macroquad::math::vec2(0., 0.),
+                phase: TouchPhase::Started,
+                time: 0.,
+            };
+            let moved = Touch {
+                position: macroquad::math::vec2(4. * UNIT, 0.),
+                phase: TouchPhase::Moved,
+                ..down.clone()
+            };
+            engine
+                .input
+                .sync(&[down, moved.clone()], &[moved], 1. / 60., 380, |t| Point::new(t.position.x, t.position.y));
+        }
+        assert!(run(&mut engine, &mut chart, 0.980).results.is_empty());
+        engine.reset_input();
         assert_eq!(grades(run(&mut engine, &mut chart, 0.996)), [Perfect]);
         engine.input.fingers.push(tap(1, 0.));
         assert_eq!(grades(run(&mut engine, &mut chart, 1.119)), [Perfect]);
